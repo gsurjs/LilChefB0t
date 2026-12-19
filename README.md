@@ -230,20 +230,27 @@ Nothing here needs the broadcaster's Google login. Reading a public live chat
 and posting as the bot both work from the bot's own Google account.
 
 1. **Google Cloud Console** — new project, enable **YouTube Data API v3**
-2. **Use Personal mode.** Start at
-   [console.cloud.google.com/auth/overview/personal](https://console.cloud.google.com/auth/overview/personal),
-   signed in as the account the bot will post as.
+2. **Get the app out of "Testing".** This is the step that matters most.
 
-   > This matters. An *External* app requesting the `youtube` scope cannot be
-   > published without completing Google's verification — which needs a
-   > registered domain, proven ownership in Search Console, and a hosted
-   > privacy policy. Leaving it in *Testing* instead caps refresh tokens at
-   > **7 days**, so the bot dies weekly.
-   >
-   > Personal mode avoids all of it: no verification, no 7-day expiry, no
-   > unverified-app warning. The tradeoff is that only the account which
-   > created the project can authorize it, and the choice cannot be changed
-   > later — neither of which matters for a single-account bot.
+   > A consent screen left in *Testing* expires refresh tokens **7 days**
+   > after consent, so the bot would die weekly with `invalid_grant`. The
+   > publishing status is on the **Audience** page
+   > ([console.cloud.google.com/auth/audience](https://console.cloud.google.com/auth/audience)),
+   > not the Branding page — it must read **In production**.
+
+   Two ways there:
+
+   - **External → Publish app.** Works, and is what this deployment uses.
+     Google may first run a branding check on the home page, privacy policy
+     and terms URLs, so point those at something that actually resolves and
+     that you control. An unverified production app still shows a
+     click-through warning and is capped at 100 users, which is irrelevant
+     for one bot.
+   - **Personal mode**, if the publish is blocked:
+     [console.cloud.google.com/auth/overview/personal](https://console.cloud.google.com/auth/overview/personal).
+     No verification, no 7-day expiry, no warning screen. The catch is that
+     it must be a *new* project, only the creating account can authorize it,
+     and the choice is permanent.
 
 3. **Credentials → OAuth client ID**, application type **"TVs and Limited
    Input devices"** (required for the device flow)
