@@ -1,0 +1,276 @@
+import { logger } from '../logger.js';
+import { config } from '../config.js';
+import { chunkMessage } from '../ai/sanitize.js';
+import { QuotaExceededError, ChatEndedError } from './api.js';
+
+/** YouTube's own cap on a live chat message. */
+const YT_MAX_MESSAGE = 200;
+
+/**
+ * Minimum spacing between chat reads, measured from the START of each call.
+ *
+ * Google holds a streaming read open for about ten seconds, so in normal
+ * operation this never binds. It exists for the failure mode: if the server
+ * starts closing streams immediately, a gap measured from when the call
+ * *returned* would allow up to 3,600 reads an hour -- 18,000 units, the whole
+ * day's budget gone in under half an hour. Pacing from the start caps the
+ * worst case at roughly 1,800 units an hour, the same as normal operation.
+ */
+const MIN_READ_INTERVAL_MS = 10_000;
+
+/** Backoff after an unexpected error, doubling to a ceiling. */
+const ERROR_BACKOFF_MS = 5000;
+const MAX_BACKOFF_MS = 120_000;
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms).unref?.());
+
+/**
+ * YouTube Live chat, shaped to match the Twitch ChatBridge.
+ *
+ * Two loops. One checks every few minutes whether the channel has gone live;
+ * the other reads chat while it is. They are separate because listening costs
+ * quota and a stream that is not running should cost almost nothing -- the
+ * live check is two units, where listening is five units roughly every ten
+ * seconds.
+ *
+ * The bot leaves chat when the stream ends, when the quota runs out, or when
+ * Google reports the chat closed, and resumes on the next live stream.
+ */
+export class YouTubeChat {
+    #api;
+    #messageHandlers = [];
+    #liveChatId = null;
+    #videoId = null;
+    #pageToken = undefined;
+    #running = false;
+    #connected = false;
+    #liveTimer = null;
+    #readLoop = null;
+    #backoff = ERROR_BACKOFF_MS;
+    #ownChannelId = null;
+    #seenFirstBatch = false;
+    #sent = 0;
+    #offlineSince = null;
+    #lastReadStartedAt = 0;
+    #minReadIntervalMs;
+
+    constructor({ api, ownChannelId = null, minReadIntervalMs = MIN_READ_INTERVAL_MS }) {
+        this.#api = api;
+        this.#ownChannelId = ownChannelId;
+        this.#minReadIntervalMs = minReadIntervalMs;
+    }
+
+    /** Wait until the next read is allowed to start. */
+    async #pace() {
+        const earliest = this.#lastReadStartedAt + this.#minReadIntervalMs;
+        const wait = earliest - Date.now();
+        if (wait > 0) await sleep(wait);
+        this.#lastReadStartedAt = Date.now();
+    }
+
+    get platform() {
+        return 'youtube';
+    }
+
+    get isConnected() {
+        return this.#connected;
+    }
+
+    get isLive() {
+        return Boolean(this.#liveChatId);
+    }
+
+    get videoId() {
+        return this.#videoId;
+    }
+
+    get messagesSent() {
+        return this.#sent;
+    }
+
+    /** Always false here: YouTube gives each message an id, so we never confuse our own. */
+    get sawDuplicateInstance() {
+        return false;
+    }
+
+    get channel() {
+        return config.youtube.channelId;
+    }
+
+    onMessage(handler) {
+        this.#messageHandlers.push(handler);
+    }
+
+    /** Begin watching for the channel to go live. Returns immediately. */
+    async connect() {
+        this.#running = true;
+        await this.#checkLive();
+        this.#liveTimer = setInterval(() => void this.#checkLive(), config.youtube.livePollMs);
+        this.#liveTimer.unref?.();
+        logger.info(
+            `YouTube watching channel ${config.youtube.channelId} ` +
+                `(live check every ${Math.round(config.youtube.livePollMs / 60_000)}m)`
+        );
+    }
+
+    async #checkLive() {
+        if (!this.#running || this.#liveChatId) return;
+
+        try {
+            const live = await this.#api.findActiveLiveChat();
+            if (!live) {
+                if (!this.#offlineSince) this.#offlineSince = Date.now();
+                return;
+            }
+
+            this.#liveChatId = live.liveChatId;
+            this.#videoId = live.videoId;
+            this.#pageToken = undefined;
+            this.#seenFirstBatch = false;
+            this.#offlineSince = null;
+            this.#connected = true;
+
+            logger.info(`YouTube is LIVE: "${live.title}" (${live.videoId}) — joining chat`);
+            this.#readLoop = this.#readMessages();
+        } catch (err) {
+            if (err instanceof QuotaExceededError) {
+                logger.warn(`YouTube live check skipped: ${err.message}`);
+                return;
+            }
+            logger.warn(`YouTube live check failed: ${err.message}`);
+        }
+    }
+
+    async #readMessages() {
+        while (this.#running && this.#liveChatId) {
+            try {
+                await this.#pace();
+                const { messages, nextPageToken, pollingIntervalMillis } = await this.#api.streamMessages({
+                    liveChatId: this.#liveChatId,
+                    pageToken: this.#pageToken
+                });
+
+                this.#pageToken = nextPageToken;
+                this.#backoff = ERROR_BACKOFF_MS;
+
+                // The first read without a page token returns up to ~75
+                // messages of history. Answering those would mean replying to
+                // commands from before the bot joined, so the backlog is
+                // skipped and only the ids are remembered.
+                if (!this.#seenFirstBatch) {
+                    this.#seenFirstBatch = true;
+                    if (messages.length > 0) {
+                        logger.info(`YouTube skipped ${messages.length} message(s) of chat backlog`);
+                    }
+                } else {
+                    for (const raw of messages) await this.#dispatch(raw);
+                }
+
+                // streamList does not return pollingIntervalMillis; the plain
+                // list fallback does, and asking for a longer gap is allowed.
+                if (pollingIntervalMillis > 0) await sleep(pollingIntervalMillis);
+            } catch (err) {
+                if (err instanceof ChatEndedError) {
+                    logger.info('YouTube live chat ended — leaving chat and watching for the next stream');
+                    this.#leaveChat();
+                    return;
+                }
+                if (err instanceof QuotaExceededError) {
+                    logger.warn(`YouTube quota exhausted — leaving chat until it resets. ${err.message}`);
+                    this.#leaveChat();
+                    return;
+                }
+
+                logger.warn(`YouTube chat read failed, retrying in ${this.#backoff / 1000}s: ${err.message}`);
+                await sleep(this.#backoff);
+                this.#backoff = Math.min(this.#backoff * 2, MAX_BACKOFF_MS);
+            }
+        }
+    }
+
+    #leaveChat() {
+        this.#liveChatId = null;
+        this.#videoId = null;
+        this.#pageToken = undefined;
+        this.#connected = false;
+        this.#readLoop = null;
+    }
+
+    async #dispatch(raw) {
+        const author = raw.authorDetails ?? {};
+        const text = raw.snippet?.displayMessage ?? raw.snippet?.textMessageDetails?.messageText ?? '';
+
+        // Only ordinary text messages are commands. Super Chats and membership
+        // events arrive here too and are handled as events, not input.
+        if (raw.snippet?.type !== 'textMessageEvent' || !text) return;
+
+        // Never act on our own output.
+        if (this.#ownChannelId && author.channelId === this.#ownChannelId) return;
+
+        const user = {
+            id: author.channelId,
+            // Channel id, not display name: YouTube display names are neither
+            // unique nor stable, so using one as an identity would let anyone
+            // inherit another viewer's cooldowns, notes or admin rights.
+            userName: author.channelId,
+            displayName: author.displayName ?? 'someone',
+            isMod: Boolean(author.isChatModerator),
+            isBroadcaster: Boolean(author.isChatOwner),
+            isAdmin: config.youtube.adminChannelIds.includes(author.channelId),
+            isSubscriber: Boolean(author.isChatSponsor)
+        };
+
+        for (const handler of this.#messageHandlers) {
+            try {
+                await handler({ platform: 'youtube', channel: this.channel, username: user.userName, user, text, msg: raw });
+            } catch (err) {
+                logger.error('YouTube message handler threw:', err);
+            }
+        }
+    }
+
+    /** Send a message, split to YouTube's 200-character limit. */
+    async say(text) {
+        if (!this.#liveChatId) {
+            logger.debug('YouTube say() ignored — not currently in a live chat');
+            return;
+        }
+
+        for (const chunk of chunkMessage(text, { limit: YT_MAX_MESSAGE - 10, maxChunks: 2 })) {
+            try {
+                await this.#api.sendMessage(this.#liveChatId, chunk);
+                this.#sent += 1;
+            } catch (err) {
+                if (err instanceof QuotaExceededError) {
+                    logger.warn('YouTube message not sent: quota exhausted');
+                    this.#leaveChat();
+                    return;
+                }
+                logger.warn(`YouTube message failed to send: ${err.message}`);
+                return;
+            }
+        }
+    }
+
+    /**
+     * YouTube live chat has no threaded replies, so a reply is a message that
+     * names the viewer. The caller already prefixes AI output with @name, so
+     * this only adds one when it is missing.
+     */
+    async reply(text, msg) {
+        const name = msg?.authorDetails?.displayName;
+        const alreadyNamed = name && text.includes(`@${name}`);
+        await this.say(alreadyNamed || !name ? text : `@${name} ${text}`);
+    }
+
+    get liveChatId() {
+        return this.#liveChatId;
+    }
+
+    quit() {
+        this.#running = false;
+        if (this.#liveTimer) clearInterval(this.#liveTimer);
+        this.#liveTimer = null;
+        this.#leaveChat();
+    }
+}

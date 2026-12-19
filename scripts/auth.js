@@ -21,6 +21,7 @@ import { startDeviceCodeFlow, exchangeDeviceCode, getTokenInfo } from '@twurple/
 import { config, paths } from '../src/config.js';
 import { getTokenInfo as inspectToken } from '@twurple/auth';
 import { TokenVault, BOT_SCOPES, BROADCASTER_SCOPES, MODERATOR_SCOPES } from '../src/twitch/auth.js';
+import { startDeviceFlow, pollDeviceFlow, YOUTUBE_SCOPE } from '../src/youtube/auth.js';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -175,7 +176,98 @@ async function mintStaticApiToken(rl) {
     return info;
 }
 
+/**
+ * Authorize the bot's Google account for YouTube Live chat.
+ *
+ * Google's device flow, which needs no redirect server -- and unlike Twitch's,
+ * the refresh token it returns is reusable, so it lives in an environment
+ * variable and needs no persistent volume.
+ *
+ * The scope is `youtube` rather than the narrower `youtube.force-ssl` because
+ * the device flow accepts only `youtube` and `youtube.readonly`, and
+ * `youtube.readonly` cannot send messages.
+ */
+async function authorizeYouTube(rl) {
+    const clientId = config.youtube.clientId;
+    const clientSecret = config.youtube.clientSecret;
+
+    if (!clientId) {
+        console.error('\nYT_CLIENT_ID is not set in .env.\n');
+        console.error('In Google Cloud Console (console.cloud.google.com):');
+        console.error('  1. Create a project and enable "YouTube Data API v3"');
+        console.error('  2. OAuth consent screen: External, and set it to "In production"');
+        console.error('     (a Testing app issues refresh tokens that die after 7 days)');
+        console.error('  3. Credentials > Create OAuth client ID');
+        console.error('     Application type: "TVs and Limited Input devices"');
+        console.error('  4. Put the client ID in YT_CLIENT_ID (and the secret in YT_CLIENT_SECRET)');
+        process.exit(1);
+    }
+
+    console.log(`\n${'─'.repeat(60)}`);
+    console.log('Authorizing YouTube');
+    console.log('─'.repeat(60));
+    console.log(`\nScope: ${YOUTUBE_SCOPE}`);
+
+    const device = await startDeviceFlow(clientId);
+
+    console.log('\n  1. Sign in to Google as the account the bot should POST AS.');
+    console.log('     This can be any account — it does not have to own the channel.');
+    console.log(`  2. Open            ${device.verification_url}`);
+    console.log(`  3. Enter the code  ${device.user_code}\n`);
+    console.log(`Waiting for authorization (expires in ${Math.floor((device.expires_in ?? 1800) / 60)} minutes)`);
+
+    const deadline = Date.now() + (device.expires_in ?? 1800) * 1000;
+    const intervalMs = Math.max(device.interval ?? 5, 1) * 1000;
+    let tokens = null;
+
+    while (Date.now() < deadline && !tokens) {
+        await sleep(intervalMs);
+        tokens = await pollDeviceFlow({ clientId, clientSecret, deviceCode: device.device_code });
+        if (!tokens) stdout.write('.');
+    }
+    if (!tokens) throw new Error('The device code expired before it was authorized.');
+    if (!tokens.refresh_token) {
+        throw new Error('Google returned no refresh token. Revoke the app at myaccount.google.com and retry.');
+    }
+
+    console.log('\n  ✅ Authorized.');
+
+    // Name the channel so it is obvious which account will be speaking.
+    try {
+        const response = await fetch('https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true', {
+            headers: { authorization: `Bearer ${tokens.access_token}` }
+        });
+        const payload = await response.json();
+        const channel = payload?.items?.[0];
+        if (channel) console.log(`     Posting as: ${channel.snippet?.title} (${channel.id})`);
+    } catch {
+        // Cosmetic only.
+    }
+
+    console.log(`\n${'─'.repeat(60)}`);
+    console.log('Set these on your host:');
+    console.log('─'.repeat(60));
+    console.log(`\nYT_REFRESH_TOKEN=${tokens.refresh_token}\n`);
+    console.log('  Also needed: YT_CLIENT_ID, YT_CLIENT_SECRET, YT_CHANNEL_ID');
+    console.log('  (YT_CHANNEL_ID is the UC... id of the channel to WATCH, not the bot.)\n');
+    console.log('  ⚠ Treat the refresh token like a password. Unlike Twitch it is reusable,');
+    console.log('    so no persistent volume is needed — but it dies after 7 days if the');
+    console.log('    OAuth consent screen is left in "Testing" status.');
+}
+
 async function main() {
+    // `npm run auth youtube` goes straight to the Google flow.
+    const wantsYouTube = process.argv.slice(2).some((a) => /^(youtube|yt)$/i.test(a));
+    if (wantsYouTube) {
+        const rl = createInterface({ input: stdin, output: stdout });
+        try {
+            await authorizeYouTube(rl);
+        } finally {
+            rl.close();
+        }
+        return;
+    }
+
     if (!config.twitch.clientId) {
         console.error('TWITCH_CLIENT_ID is not set in .env.\n');
         console.error('Register an app at https://dev.twitch.tv/console/apps with:');
@@ -318,6 +410,12 @@ async function main() {
 
         printDeploySeeds(seeds);
         console.log('\n✅ Done. Start the bot with `npm start`.\n');
+
+        if (config.youtube.clientId || config.youtube.refreshToken) {
+            console.log('YouTube is also configured. Re-run `npm run auth youtube` to reauthorize it.\n');
+        } else {
+            console.log('Want the bot on YouTube too? Run `npm run auth youtube`.\n');
+        }
     } finally {
         rl.close();
         await vault.close();

@@ -1,4 +1,5 @@
 import { LEVEL } from './registry.js';
+import { CAP } from '../platform.js';
 import { config } from '../config.js';
 import { cleanUsername, humanDuration, plural } from '../util.js';
 
@@ -30,12 +31,20 @@ export function infoCommands() {
             name: '!uptime',
             help: 'How long the stream has been live.',
             globalCooldown: 15_000,
-            handler: async ({ bot }) => {
-                const status = await bot.api.getStreamStatus();
+            handler: async ({ caps, platform, user }) => {
+                if (!caps.has(CAP.STREAM_INFO)) return `@${user.displayName}, ${caps.missing(CAP.STREAM_INFO, platform)}`;
+
+                const status = await caps.streamInfo();
                 if (!status.live) return `${config.twitch.channelName} is not live right now. 😴`;
-                return `🔴 ${config.twitch.channelName} has been live for ${humanDuration(
-                    Date.now() - status.startedAt.getTime()
-                )}, playing ${status.game || 'something'} for ${plural(status.viewers, 'viewer')}.`;
+
+                const since = status.startedAt ? humanDuration(Date.now() - status.startedAt.getTime()) : 'a while';
+                // YouTube has no category on a live broadcast, so say nothing
+                // rather than invent one.
+                const playing = status.game ? `, playing ${status.game}` : '';
+                return `🔴 ${config.twitch.channelName} has been live for ${since}${playing} for ${plural(
+                    status.viewers,
+                    'viewer'
+                )}.`;
             }
         },
         {
@@ -43,7 +52,11 @@ export function infoCommands() {
             aliases: ['!category'],
             help: 'What is being played.',
             globalCooldown: 15_000,
-            handler: async ({ bot }) => {
+            handler: async ({ bot, platform, user }) => {
+                // Only Twitch has categories; YouTube live broadcasts have none.
+                if (platform !== 'twitch') {
+                    return `@${user.displayName}, YouTube streams don't have a category.`;
+                }
                 const status = await bot.api.getStreamStatus();
                 if (status.live) return `🎮 Currently playing: ${status.game || 'not set'}`;
                 const channel = await bot.api.getChannelInfo();
@@ -54,9 +67,12 @@ export function infoCommands() {
             name: '!title',
             help: 'The current stream title.',
             globalCooldown: 15_000,
-            handler: async ({ bot }) => {
-                const status = await bot.api.getStreamStatus();
-                if (status.live) return `📺 ${status.title || 'No title set.'}`;
+            handler: async ({ caps, bot, platform, user }) => {
+                if (caps.has(CAP.STREAM_INFO)) {
+                    const status = await caps.streamInfo();
+                    if (status.live) return `📺 ${status.title || 'No title set.'}`;
+                }
+                if (platform !== 'twitch') return `@${user.displayName}, nothing is live right now.`;
                 const channel = await bot.api.getChannelInfo();
                 return `📺 Offline. Last title: ${channel?.title || 'unknown'}`;
             }
@@ -66,9 +82,12 @@ export function infoCommands() {
             help: 'How long you (or someone else) has followed.',
             usage: '!followage [@user]',
             userCooldown: 10_000,
-            handler: async ({ user, args, bot }) => {
+            handler: async ({ user, args, caps, platform }) => {
+                if (!caps.has(CAP.FOLLOWAGE)) {
+                    return `@${user.displayName}, ${caps.missing(CAP.FOLLOWAGE, platform)} YouTube doesn't expose subscription dates.`;
+                }
                 const target = args.length > 0 ? cleanUsername(args[0]) : user.userName;
-                const result = await bot.api.getFollowage(target);
+                const result = await caps.followage(target);
 
                 if (!result.found) return `@${user.displayName}, there is no Twitch user named "${target}".`;
                 if (!result.following) {
@@ -89,10 +108,13 @@ export function infoCommands() {
             level: LEVEL.MOD,
             help: 'Shout out another streamer, with what they last played.',
             usage: '!so <@user>',
-            handler: async ({ user, args, bot }) => {
+            handler: async ({ user, args, caps, platform }) => {
                 if (args.length === 0) return `@${user.displayName}, usage: !so <@user>`;
+                if (!caps.has(CAP.SHOUTOUT)) {
+                    return `📣 Go show ${cleanUsername(args[0])} some love!`;
+                }
 
-                const info = await bot.api.getShoutoutInfo(args[0]);
+                const info = await caps.shoutout(args[0]);
                 if (!info) return `@${user.displayName}, there is no Twitch user named "${cleanUsername(args[0])}".`;
 
                 const playing = info.game ? ` They were last seen in ${info.game}.` : '';
@@ -105,8 +127,11 @@ export function infoCommands() {
             aliases: ['!clips'],
             help: 'The most recent clip from the channel.',
             globalCooldown: 30_000,
-            handler: async ({ bot }) => {
-                const clips = await bot.api.getRecentClips(1);
+            handler: async ({ caps, platform, user }) => {
+                if (!caps.has(CAP.CLIPS)) {
+                    return `@${user.displayName}, ${caps.missing(CAP.CLIPS, platform)}`;
+                }
+                const clips = await caps.clips(1);
                 if (clips.length === 0) return 'No clips on this channel yet. Be the first! ✂️';
                 const [clip] = clips;
                 return `✂️ "${clip.title}" — clipped by ${clip.creator}: ${clip.url}`;

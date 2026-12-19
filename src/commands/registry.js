@@ -1,4 +1,3 @@
-import { config } from '../config.js';
 import { logger } from '../logger.js';
 
 export const LEVEL = {
@@ -9,7 +8,15 @@ export const LEVEL = {
 
 const PRUNE_INTERVAL_MS = 5 * 60 * 1000;
 
-export const isAdmin = (user) => config.twitch.authorizedUsers.includes(user.userName.toLowerCase());
+/**
+ * Admin status is decided by the platform adapter, not here.
+ *
+ * Twitch matches AUTHORIZED_USERS against the login; YouTube matches
+ * YT_ADMIN_CHANNEL_IDS against the channel id, because YouTube display names
+ * are neither unique nor stable and matching one would hand admin to anyone
+ * willing to rename themselves.
+ */
+export const isAdmin = (user) => user.isAdmin === true;
 export const isMod = (user) => user.isMod || user.isBroadcaster || isAdmin(user);
 
 /**

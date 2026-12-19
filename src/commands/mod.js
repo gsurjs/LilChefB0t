@@ -1,6 +1,30 @@
 import { LEVEL } from './registry.js';
+import { CAP } from '../platform.js';
 import { logger } from '../logger.js';
 import { cleanUsername, humanDuration } from '../util.js';
+
+/**
+ * Moderation targets differ by platform.
+ *
+ * Twitch resolves a login to a user id. YouTube has no name lookup at all --
+ * bans take a channel id, which is only known for someone who has posted in
+ * this chat. So on YouTube the target must be found in the recent window
+ * rather than typed.
+ */
+const resolveTarget = (ctx, raw) => {
+    const name = cleanUsername(raw);
+    if (ctx.platform !== 'youtube') return name;
+
+    const seen = ctx.bot.recentChatters?.find(
+        (u) => u.platform === 'youtube' && u.displayName.toLowerCase() === name
+    );
+    if (!seen) {
+        throw new Error(
+            `on YouTube I can only moderate someone who has posted recently, and I have not seen "${name}".`
+        );
+    }
+    return seen;
+};
 
 /**
  * Moderation, through the Helix API.
@@ -43,12 +67,14 @@ export function modCommands() {
             level: LEVEL.MOD,
             help: 'Permanently ban a user.',
             usage: '!ban <@user> [reason]',
-            handler: async ({ user, args, bot }) => {
+            handler: async (ctx) => {
+                const { user, args, caps, platform } = ctx;
                 if (args.length === 0) return `❌ @${user.displayName}, usage: !ban <@user> [reason]`;
+                if (!caps.has(CAP.MODERATION)) return `❌ @${user.displayName}, ${caps.missing(CAP.MODERATION, platform)}`;
 
                 const reason = args.slice(1).join(' ');
                 try {
-                    const target = await bot.api.banUser(args[0], reason);
+                    const target = await caps.moderation.ban(resolveTarget(ctx, args[0]), reason);
                     logger.info(`BAN ${target.name} by ${user.userName}${reason ? ` — ${reason}` : ''}`);
                     return `🔨 ${target.displayName} has been banned${reason ? ` (${reason})` : ''}.`;
                 } catch (err) {
@@ -61,11 +87,15 @@ export function modCommands() {
             level: LEVEL.MOD,
             help: 'Lift a ban or timeout.',
             usage: '!unban <@user>',
-            handler: async ({ user, args, bot }) => {
+            handler: async (ctx) => {
+                const { user, args, caps, platform } = ctx;
                 if (args.length === 0) return `❌ @${user.displayName}, usage: !unban <@user>`;
+                if (!caps.moderation?.unban) {
+                    return `❌ @${user.displayName}, ${caps.missing('unban', platform)} Use the channel's moderation tools.`;
+                }
 
                 try {
-                    const target = await bot.api.unbanUser(args[0]);
+                    const target = await caps.moderation.unban(resolveTarget(ctx, args[0]));
                     logger.info(`UNBAN ${target.name} by ${user.userName}`);
                     return `🔓 ${target.displayName} has been unbanned.`;
                 } catch (err) {
@@ -79,8 +109,10 @@ export function modCommands() {
             level: LEVEL.MOD,
             help: 'Time a user out. Duration accepts 60, 10m, 1h, 1d.',
             usage: '!timeout <@user> [duration] [reason]',
-            handler: async ({ user, args, bot }) => {
+            handler: async (ctx) => {
+                const { user, args, caps, platform } = ctx;
                 if (args.length === 0) return `❌ @${user.displayName}, usage: !timeout <@user> [duration] [reason]`;
+                if (!caps.has(CAP.MODERATION)) return `❌ @${user.displayName}, ${caps.missing(CAP.MODERATION, platform)}`;
 
                 // Duration is optional, so decide whether args[1] is one.
                 const parsed = parseDuration(args[1]);
@@ -92,7 +124,7 @@ export function modCommands() {
                 }
 
                 try {
-                    const target = await bot.api.timeoutUser(cleanUsername(args[0]), seconds, reason);
+                    const target = await caps.moderation.timeout(resolveTarget(ctx, args[0]), seconds, reason);
                     logger.info(`TIMEOUT ${target.name} ${seconds}s by ${user.userName}${reason ? ` — ${reason}` : ''}`);
                     return `⏳ ${target.displayName} timed out for ${humanDuration(seconds * 1000)}${
                         reason ? ` (${reason})` : ''
@@ -115,9 +147,12 @@ export function modCommands() {
             name: '!clear',
             level: LEVEL.MOD,
             help: 'Clear the chat.',
-            handler: async ({ user, bot }) => {
+            handler: async ({ user, caps, platform }) => {
+                if (!caps.has(CAP.CLEAR_CHAT)) {
+                    return `❌ @${user.displayName}, ${caps.missing(CAP.CLEAR_CHAT, platform)} YouTube has no bulk clear.`;
+                }
                 try {
-                    await bot.api.clearChat();
+                    await caps.clearChat();
                     logger.info(`CHAT CLEARED by ${user.userName}`);
                     return null; // The clear itself is the feedback.
                 } catch (err) {

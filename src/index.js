@@ -1,10 +1,9 @@
 import { createRequire } from 'node:module';
 
-import { config, validateConfig, paths } from './config.js';
+import { config, validateConfig, paths, youtubeEnabled } from './config.js';
 import { logger } from './logger.js';
-import { createAuthProvider, createChatAuthProvider } from './twitch/auth.js';
-import { TwitchApi } from './twitch/api.js';
-import { ChatBridge } from './twitch/chat.js';
+import { createTwitchPlatform } from './twitch/platform.js';
+import { createYouTubePlatform } from './youtube/platform.js';
 import { EventBridge } from './twitch/events.js';
 import { Persona } from './ai/persona.js';
 import { ChatMemory } from './ai/memory.js';
@@ -47,14 +46,23 @@ async function main() {
         process.exit(1);
     }
 
-    // --- Twitch -----------------------------------------------------------
-    // Two providers, because the identity that chats and the identity that
-    // calls Helix do not have to be the same account. With a static bot chat
-    // token set, chat posts as the bot while the API runs on the broadcaster.
-    const { provider, vault, knownUserIds } = await createAuthProvider();
-    const chatProvider = await createChatAuthProvider(provider);
-    const twitchApi = await new TwitchApi(provider, { knownUserIds }).init();
-    const chat = new ChatBridge(chatProvider);
+    // --- Platforms ---------------------------------------------------------
+    // Twitch is required; YouTube joins only when configured. Both expose the
+    // same interface, so everything below this point is platform-neutral.
+    const twitch = await createTwitchPlatform();
+    const { chat, api: twitchApi, vault } = twitch;
+    const platforms = [twitch];
+
+    if (youtubeEnabled()) {
+        try {
+            platforms.push(await createYouTubePlatform());
+        } catch (err) {
+            // YouTube is an addition, never a reason to take Twitch down.
+            logger.error(`YouTube setup failed, continuing on Twitch only:\n  ${err.message}`);
+        }
+    } else {
+        logger.info('YouTube not configured — Twitch only');
+    }
 
     // --- AI ---------------------------------------------------------------
     const persona = await new Persona().load();
@@ -88,59 +96,75 @@ async function main() {
         registry,
         persona,
         autopost,
+        platforms,
+        get recentChatters() {
+            return memory.recentChatters;
+        },
         events: null,
         say: (text) => chat.say(text),
         shutdown: (code) => void shutdown(code)
     };
 
     // --- Message pipeline -------------------------------------------------
-    chat.onMessage(async ({ username, text, msg }) => {
-        const user = msg.userInfo;
-        logger.debug(`<${username}> ${text}`);
+    // One handler, attached to every platform. `platform` carries the chat
+    // transport and the capability set, so nothing here branches on a name
+    // except where the platforms genuinely differ.
+    const handleMessage = (platform) => async ({ username, user, text, msg }) => {
+        logger.debug(`[${platform.name}] <${user.displayName}> ${text}`);
 
         // Every message feeds the rolling window, so a reply three messages
         // later still knows what the room was talking about.
         memory.remember({ username, displayName: user.displayName, text });
+        memory.sawChatter({ platform: platform.name, id: user.id, userName: username, displayName: user.displayName });
 
         const ctx = {
-            channel: chat.channel,
+            platform: platform.name,
+            caps: platform.caps,
+            chat: platform.chat,
+            channel: platform.chat.channel,
             user,
             text,
             msg,
             bot,
             reply: async (response) => {
-                await chat.reply(response, msg);
-                memory.remember({ username: config.twitch.botUsername, displayName: 'LilChef', text: response, isBot: true });
+                await platform.chat.reply(response, msg);
+                memory.remember({
+                    username: config.twitch.botUsername,
+                    displayName: 'LilChef',
+                    text: response,
+                    isBot: true
+                });
             },
-            say: (response) => chat.say(response)
+            say: (response) => platform.chat.say(response)
         };
 
         if (await registry.dispatch(ctx)) return;
 
-        // Cheers are ordinary messages carrying bits, not a separate event.
-        if (msg.isCheer && (await bot.events?.handleCheer(msg, user))) return;
+        // Twitch delivers cheers as ordinary messages carrying bits.
+        if (platform.name === 'twitch' && msg.isCheer && (await bot.events?.handleCheer(msg, user))) return;
 
-        // Greet genuinely new chatters. `isFirst` is Twitch's own flag, so this
-        // fires once per person per channel, not once per session.
-        if (msg.isFirst) {
+        // Greet genuinely new chatters. Twitch flags this itself; YouTube has
+        // no equivalent, so it simply never fires there.
+        if (platform.name === 'twitch' && msg.isFirst) {
             logger.info(`First-time chatter: ${user.displayName}`);
-            await chat.reply(
+            await ctx.reply(
                 pick([
                     `👋 First time in the kitchen, @${user.displayName}? Welcome in!`,
                     `🧑🏻‍🍳 Fresh face! Welcome @${user.displayName}, make yourself at home.`
-                ]),
-                msg
+                ])
             );
             return;
         }
 
         // Someone talking to the bot by name, without a command.
         if (config.ai.respondToMentions && bot.state.aiEnabled && config.ai.apiKey && addressesBot(text)) {
-            if (!mentionAllowed(username)) {
+            // Keyed per platform, so the same person on both does not silence
+            // themselves on one by using the other.
+            if (!mentionAllowed(`${platform.name}:${username}`)) {
                 logger.debug(`Mention from ${username} suppressed by cooldown`);
                 return;
             }
-            logger.info(`Mention from ${username}: ${text}`);
+            logger.info(`[${platform.name}] Mention from ${user.displayName}: ${text}`);
             const result = await ai.ask({
                 username,
                 displayName: user.displayName,
@@ -150,9 +174,11 @@ async function main() {
                 await ctx.reply(line);
             }
         }
-    });
+    };
 
-    await chat.connect();
+    for (const platform of platforms) platform.chat.onMessage(handleMessage(platform));
+
+    for (const platform of platforms) await platform.chat.connect();
 
     // --- EventSub ---------------------------------------------------------
     bot.events = new EventBridge({ twitchApi, chat, ai, state: bot.state }).start();
@@ -176,6 +202,7 @@ async function main() {
         `Budget:     $${config.ai.dailyUsdCap.toFixed(2)}/day`,
         `Data:       ${config.dataDir} [${config.dataDirSource}]`,
         `Events:     ${bot.events.activeNames.join(', ') || 'none'}`,
+        `Platforms:  ${platforms.map((p) => p.name).join(', ')}`,
         `Admins:     ${config.twitch.authorizedUsers.join(', ') || 'none'}`,
         `Autopost:   ${autopost.isEnabled ? 'on' : 'off (!autopost on)'}`
     ]);
@@ -191,12 +218,17 @@ async function main() {
         registry.stop();
         persona.close();
         bot.events?.stop();
-        chat.quit();
+        for (const platform of platforms) platform.chat.quit();
         health.close();
 
         // Flush everything we would otherwise lose: spend ledger, viewer notes,
-        // and any token refreshed in the last second.
-        await Promise.allSettled([ledger.close(), memory.close(), vault.close()]);
+        // any token refreshed in the last second, and the YouTube quota count.
+        await Promise.allSettled([
+            ledger.close(),
+            memory.close(),
+            vault.close(),
+            ...platforms.map((p) => p.quota?.close()).filter(Boolean)
+        ]);
         logger.info('Clean exit.');
         process.exit(code);
     }

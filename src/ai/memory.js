@@ -2,6 +2,8 @@ import { JsonStore } from '../store.js';
 import { paths, config } from '../config.js';
 
 const MAX_LINE_LENGTH = 300;
+/** Enough to cover anyone a mod would plausibly act on. */
+const MAX_CHATTERS = 200;
 const MAX_NOTE_LENGTH = 200;
 const MAX_NOTES = 500;
 
@@ -18,6 +20,7 @@ const MAX_NOTES = 500;
  */
 export class ChatMemory {
     #window = [];
+    #chatters = new Map();
     #notesStore;
     #limit;
 
@@ -30,6 +33,32 @@ export class ChatMemory {
         await this.#notesStore.load();
         this.#notesStore.data.users ??= {};
         return this;
+    }
+
+    /**
+     * Everyone seen recently, newest last.
+     *
+     * YouTube moderation needs this: its API bans by channel id and offers no
+     * name lookup, so the only way to act on "@Spammer" is to have seen them
+     * speak. Twitch does not need it, but keeping one list avoids a second
+     * code path.
+     */
+    get recentChatters() {
+        return [...this.#chatters.values()];
+    }
+
+    /** Note who someone is, so a moderator can refer to them by name later. */
+    sawChatter({ platform, id, userName, displayName }) {
+        if (!userName) return;
+        const key = `${platform}:${userName}`;
+        // Delete first so re-inserting moves them to the end (newest last).
+        this.#chatters.delete(key);
+        this.#chatters.set(key, { platform, id, userName, displayName });
+
+        if (this.#chatters.size > MAX_CHATTERS) {
+            const oldest = this.#chatters.keys().next().value;
+            this.#chatters.delete(oldest);
+        }
     }
 
     /** Record a chat line. Called for every message, so it stays cheap. */

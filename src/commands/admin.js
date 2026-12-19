@@ -75,13 +75,37 @@ export function adminCommands() {
             help: 'Full bot health report.',
             handler: ({ bot }) => {
                 const events = bot.events?.activeNames ?? [];
+                const where = bot.platforms
+                    .map((p) => `${p.name}${p.chat.isConnected ? '✅' : '❌'}`)
+                    .join(' ');
                 return (
                     `🧑🏻‍🍳 v${bot.version} | up ${humanDuration(Date.now() - bot.startedAt)} | ` +
-                    `${bot.registry.size} commands | chat ${bot.chat.isConnected ? '✅' : '❌'} | ` +
+                    `${bot.registry.size} commands | ${where} | ` +
                     `events: ${events.length > 0 ? events.join(',') : 'none'} | ` +
                     `autopost ${bot.autopost.isEnabled ? 'on' : 'off'}` +
                     // Worth shouting about: it means every command answers twice.
                     (bot.chat.sawDuplicateInstance ? ' | ⚠️ DUPLICATE INSTANCE RUNNING' : '')
+                );
+            }
+        },
+        {
+            name: '!yt-status',
+            aliases: ['!quota'],
+            level: LEVEL.ADMIN,
+            help: 'YouTube connection and quota usage.',
+            handler: ({ bot }) => {
+                const yt = bot.platforms.find((p) => p.name === 'youtube');
+                if (!yt) return '📺 YouTube is not configured on this bot.';
+
+                const q = yt.quota.summary;
+                // 5 units roughly every 10s of listening.
+                const perHour = (3600 / 10) * 5;
+                const hoursLeft = (q.remaining / perHour).toFixed(1);
+
+                return (
+                    `📺 YouTube: ${yt.chat.isLive ? `🔴 in chat (${yt.chat.videoId})` : 'watching for a stream'} | ` +
+                    `quota ${q.used}/${q.limit} (${q.percentUsed}%) for ${q.day} Pacific | ` +
+                    `~${hoursLeft}h of listening left | ${yt.chat.messagesSent} sent today`
                 );
             }
         },

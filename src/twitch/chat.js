@@ -2,6 +2,7 @@ import { ChatClient } from '@twurple/chat';
 import { logger } from '../logger.js';
 import { config } from '../config.js';
 import { chunkMessage } from '../ai/sanitize.js';
+import { normaliseUser } from '../platform.js';
 
 const CONNECT_TIMEOUT_MS = 20_000;
 
@@ -41,6 +42,10 @@ export class ChatBridge {
 
     get isConnected() {
         return this.#client.isConnected;
+    }
+
+    get platform() {
+        return 'twitch';
     }
 
     #wireLifecycle() {
@@ -107,9 +112,19 @@ export class ChatBridge {
                 // Never act on our own output, however many instances there are.
                 if (username.toLowerCase() === config.twitch.botUsername) return;
 
+                const user = normaliseUser({
+                    id: msg.userInfo.userId,
+                    userName: msg.userInfo.userName,
+                    displayName: msg.userInfo.displayName,
+                    isMod: msg.userInfo.isMod,
+                    isBroadcaster: msg.userInfo.isBroadcaster,
+                    isAdmin: config.twitch.authorizedUsers.includes(username.toLowerCase()),
+                    isSubscriber: msg.userInfo.isSubscriber
+                });
+
                 for (const fn of this.#messageHandlers) {
                     try {
-                        await fn({ channel, username, text, msg });
+                        await fn({ platform: 'twitch', channel, username, user, text, msg });
                     } catch (err) {
                         logger.error('Message handler threw:', err);
                     }

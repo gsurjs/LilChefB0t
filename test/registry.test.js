@@ -2,12 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { CommandRegistry, LEVEL } from '../src/commands/registry.js';
-import { config } from '../src/config.js';
 
-const viewer = { userName: 'viewer', displayName: 'Viewer', isMod: false, isBroadcaster: false };
-const mod = { userName: 'themod', displayName: 'TheMod', isMod: true, isBroadcaster: false };
-const broadcaster = { userName: 'rogue', displayName: 'Rogue', isMod: false, isBroadcaster: true };
-const admin = { userName: 'adminuser', displayName: 'AdminUser', isMod: false, isBroadcaster: false };
+// Admin is a flag the platform adapter sets, so the fixtures carry it
+// directly rather than relying on a config lookup inside the registry.
+const viewer = { userName: 'viewer', displayName: 'Viewer', isMod: false, isBroadcaster: false, isAdmin: false };
+const mod = { userName: 'themod', displayName: 'TheMod', isMod: true, isBroadcaster: false, isAdmin: false };
+const broadcaster = { userName: 'rogue', displayName: 'Rogue', isMod: false, isBroadcaster: true, isAdmin: false };
+const admin = { userName: 'adminuser', displayName: 'AdminUser', isMod: false, isBroadcaster: false, isAdmin: true };
 
 /** Collect replies instead of sending them. */
 function contextFor(user, text) {
@@ -17,10 +18,6 @@ function contextFor(user, text) {
         sent
     };
 }
-
-test.before(() => {
-    config.twitch.authorizedUsers = ['adminuser'];
-});
 
 test('dispatch ignores non-commands and unknown commands', async () => {
     const registry = new CommandRegistry().register({ name: '!ping', handler: () => 'pong' });

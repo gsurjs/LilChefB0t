@@ -106,6 +106,45 @@ export const config = {
         cheerThreshold: num('AI_CHEER_THRESHOLD', 100)
     },
 
+    /**
+     * YouTube Live chat, as a second platform alongside Twitch.
+     *
+     * Everything here is optional: with no YT_REFRESH_TOKEN the bot runs
+     * Twitch-only, exactly as before.
+     *
+     * Only OAuth credentials are needed, no separate API key -- the `youtube`
+     * scope covers the public reads too, and one credential is one fewer thing
+     * to rotate.
+     */
+    youtube: {
+        clientId: str('YT_CLIENT_ID'),
+        clientSecret: str('YT_CLIENT_SECRET'),
+        refreshToken: str('YT_REFRESH_TOKEN'),
+
+        /** The channel to watch: the UC... id from the channel's URL. */
+        channelId: str('YT_CHANNEL_ID'),
+
+        /**
+         * Admins on YouTube, by channel id.
+         *
+         * Not by display name: YouTube display names are not unique and can be
+         * changed at will, so matching on one would let anybody claim admin.
+         */
+        adminChannelIds: list('YT_ADMIN_CHANNEL_IDS'),
+
+        /** Daily unit allowance. Raise it only after Google grants an increase. */
+        dailyUnits: num('YT_DAILY_UNITS', 10_000),
+
+        /** Units held back so the bot can still reply once listening has run long. */
+        reserveUnits: num('YT_RESERVE_UNITS', 1000),
+
+        /** How often to check whether the channel has gone live, in ms. */
+        livePollMs: num('YT_LIVE_POLL_MS', 5 * 60 * 1000),
+
+        /** Stop listening after this many minutes with the stream offline. */
+        idleShutdownMinutes: num('YT_IDLE_SHUTDOWN_MINUTES', 10)
+    },
+
     socials: {
         discord: str('DISCORD_INVITE'),
         twitter: str('TWITTER_HANDLE'),
@@ -163,8 +202,13 @@ export const config = {
 export const paths = {
     tokens: path.join(config.dataDir, 'tokens.json'),
     budget: path.join(config.dataDir, 'budget.json'),
-    notes: path.join(config.dataDir, 'notes.json')
+    notes: path.join(config.dataDir, 'notes.json'),
+    ytQuota: path.join(config.dataDir, 'yt-quota.json')
 };
+
+/** True when enough is configured to attempt a YouTube connection. */
+export const youtubeEnabled = () =>
+    Boolean(config.youtube.clientId && config.youtube.refreshToken && config.youtube.channelId);
 
 /**
  * Collect every configuration problem at once rather than failing on the first.
@@ -207,6 +251,21 @@ export function validateConfig() {
     if (!config.socials.discord) warnings.push('DISCORD_INVITE is not set — !discord will be unhelpful');
     if (config.ai.dailyUsdCap <= 0) {
         warnings.push('AI_DAILY_USD_CAP is 0 or negative — all AI requests will be refused');
+    }
+
+    // Partial YouTube config is almost always a half-finished setup rather than
+    // an intentional state, so name the missing piece instead of staying quiet.
+    const ytFields = {
+        YT_CLIENT_ID: config.youtube.clientId,
+        YT_REFRESH_TOKEN: config.youtube.refreshToken,
+        YT_CHANNEL_ID: config.youtube.channelId
+    };
+    const ytSet = Object.entries(ytFields).filter(([, v]) => v);
+    if (ytSet.length > 0 && ytSet.length < Object.keys(ytFields).length) {
+        const missing = Object.entries(ytFields)
+            .filter(([, v]) => !v)
+            .map(([k]) => k);
+        warnings.push(`YouTube is partly configured — missing ${missing.join(', ')}. Staying Twitch-only.`);
     }
 
     const validEfforts = ['low', 'medium', 'high'];

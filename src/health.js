@@ -17,7 +17,10 @@ export function startHealthServer(bot) {
         }
 
         const spend = bot.ledger.summary;
+        // Twitch must be connected; YouTube being between streams is normal
+        // and must not make the service look unhealthy.
         const healthy = bot.chat.isConnected && !bot.chat.sawDuplicateInstance;
+        const youtube = bot.platforms?.find((p) => p.name === 'youtube');
         const body = {
             status: healthy ? 'ok' : 'degraded',
             version: bot.version,
@@ -25,6 +28,14 @@ export function startHealthServer(bot) {
             chat: { connected: bot.chat.isConnected, channel: bot.chat.channel },
             events: bot.events?.activeNames ?? [],
             duplicateInstanceDetected: bot.chat.sawDuplicateInstance,
+            youtube: youtube
+                ? {
+                      inChat: youtube.chat.isLive,
+                      videoId: youtube.chat.videoId,
+                      quota: youtube.quota.summary,
+                      messagesSent: youtube.chat.messagesSent
+                  }
+                : null,
             ai: {
                 enabled: bot.state.aiEnabled,
                 model: config.ai.model,

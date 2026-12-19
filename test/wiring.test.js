@@ -181,3 +181,115 @@ test('AI replies are prefixed, sanitised and chunked before reaching chat', () =
     const empty = formatAiReply({ ok: true, text: '   ' }, 'Viewer');
     assert.match(empty[0], /came back with nothing/);
 });
+
+/**
+ * The command context gained `platform` and `caps` when YouTube was added.
+ * These run the real registry with the real command set over a fake platform,
+ * so a command reaching for something the context no longer provides fails
+ * here rather than in chat.
+ */
+import { capabilities, CAP, normaliseUser } from '../src/platform.js';
+
+function fakePlatform(name, declared) {
+    return {
+        name,
+        caps: capabilities(declared),
+        chat: { channel: 'chan', isConnected: true, say: async () => {}, reply: async () => {} }
+    };
+}
+
+async function runOn(platform, text, user) {
+    const registry = buildRegistry();
+    const sent = [];
+    await registry.dispatch({
+        platform: platform.name,
+        caps: platform.caps,
+        chat: platform.chat,
+        channel: 'chan',
+        user,
+        text,
+        msg: {},
+        bot: {
+            version: '2.0.0',
+            startedAt: Date.now() - 60_000,
+            registry,
+            recentChatters: [],
+            state: { aiEnabled: false },
+            platforms: [platform]
+        },
+        reply: async (line) => void sent.push(line),
+        say: async (line) => void sent.push(line)
+    });
+    return sent;
+}
+
+const viewerOn = () => normaliseUser({ id: '1', userName: 'viewer', displayName: 'Viewer' });
+const modOn = () => normaliseUser({ id: '2', userName: 'themod', displayName: 'TheMod', isMod: true });
+
+test('platform-neutral commands work identically on both platforms', async () => {
+    const twitch = fakePlatform('twitch', {});
+    const youtube = fakePlatform('youtube', {});
+
+    for (const platform of [twitch, youtube]) {
+        for (const command of ['!commands', '!dice', '!flip', '!rules', '!socials', '!botuptime']) {
+            const sent = await runOn(platform, command, viewerOn());
+            assert.equal(sent.length >= 1, true, `${command} produced nothing on ${platform.name}`);
+            assert.ok(
+                !/undefined|\[object Object\]|NaN/.test(sent[0]),
+                `${command} on ${platform.name} rendered badly: ${sent[0]}`
+            );
+        }
+    }
+});
+
+test('a Twitch-only command declines cleanly on YouTube rather than throwing', async () => {
+    const youtube = fakePlatform('youtube', { [CAP.STREAM_INFO]: async () => ({ live: false }) });
+
+    for (const command of ['!followage', '!clip', '!game']) {
+        const sent = await runOn(youtube, command, viewerOn());
+        assert.equal(sent.length, 1, `${command} should answer once`);
+        assert.ok(
+            /isn't available on YouTube|don't have a category|doesn't expose/i.test(sent[0]),
+            `${command} should explain itself, got: ${sent[0]}`
+        );
+    }
+});
+
+test('!uptime uses whichever stream-info capability the platform offers', async () => {
+    const started = new Date(Date.now() - 2 * 60 * 60 * 1000);
+
+    const twitch = fakePlatform('twitch', {
+        [CAP.STREAM_INFO]: async () => ({ live: true, game: 'Hades II', viewers: 120, startedAt: started })
+    });
+    const onTwitch = await runOn(twitch, '!uptime', viewerOn());
+    assert.match(onTwitch[0], /2 hours/);
+    assert.match(onTwitch[0], /Hades II/);
+
+    // YouTube has no category, so the message must simply omit it.
+    const youtube = fakePlatform('youtube', {
+        [CAP.STREAM_INFO]: async () => ({ live: true, game: null, viewers: 90, startedAt: started })
+    });
+    const onYouTube = await runOn(youtube, '!uptime', viewerOn());
+    assert.match(onYouTube[0], /2 hours/);
+    assert.ok(!/playing/.test(onYouTube[0]), 'must not claim a category YouTube does not have');
+    assert.match(onYouTube[0], /90 viewers/);
+});
+
+test('moderation runs through capabilities on whichever platform provides it', async () => {
+    const banned = [];
+    const twitch = fakePlatform('twitch', {
+        [CAP.MODERATION]: {
+            ban: async (user) => {
+                banned.push(user);
+                return { displayName: 'Target' };
+            },
+            timeout: async () => ({ displayName: 'Target' }),
+            unban: async () => ({ displayName: 'Target' })
+        },
+        [CAP.CLEAR_CHAT]: async () => {}
+    });
+
+    const sent = await runOn(twitch, '!ban spammer rude', modOn());
+    assert.match(sent[0], /banned/);
+    assert.equal(banned.length, 1);
+});

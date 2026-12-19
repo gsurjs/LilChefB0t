@@ -219,6 +219,85 @@ effort `high` — which is why `CLAUDE_EFFORT` is validated down to `low`/`mediu
 
 ---
 
+## YouTube Live (optional)
+
+The bot can run both chats from one process, sharing one brain: the same
+persona, conversation memory, spend cap and command set.
+
+### Setup
+
+Nothing here needs the broadcaster's Google login. Reading a public live chat
+and posting as the bot both work from the bot's own Google account.
+
+1. **Google Cloud Console** — new project, enable **YouTube Data API v3**
+2. **OAuth consent screen** — External, then **set it to "In production"**
+   > A consent screen left in *Testing* issues refresh tokens that expire
+   > after 7 days. The bot names this specifically if it ever sees
+   > `invalid_grant`, but it is easier to avoid.
+3. **Credentials → OAuth client ID**, application type **"TVs and Limited
+   Input devices"** (required for the device flow)
+4. `npm run auth youtube` — prints a code for google.com/device, then the
+   `YT_REFRESH_TOKEN` to set
+5. Set `YT_CHANNEL_ID` to the `UC...` id of the channel to watch
+
+For `!ban` / `!timeout` on YouTube, the broadcaster adds the bot's account as
+a **live chat moderator** in YouTube Studio. A designated moderator is
+sufficient; owner access is not required.
+
+Unlike Twitch's device-code tokens, Google refresh tokens are reusable, so
+`YT_REFRESH_TOKEN` lives in an environment variable and needs no volume.
+
+### The quota, which shapes everything
+
+YouTube bills every call against **10,000 units/day**, resetting at midnight
+Pacific. There is no free persistent connection.
+
+| Operation | Cost | In practice |
+|---|---|---|
+| Read chat (`streamList`) | 5 | ~1,800 units/hour — the server closes each stream after ~10s |
+| Send a message | 20 | |
+| Live check | 2 | every 5 min = 576/day |
+
+That budgets to roughly a **4-hour stream**:
+
+```
+3h listening + 150 replies   ~8,976 / 10,000   fits
+4h listening +  50 replies   ~8,776 / 10,000   fits
+4h listening + 150 replies  ~10,776 / 10,000   over
+```
+
+The bot protects the budget by only joining chat while the channel is live,
+holding back `YT_RESERVE_UNITS` so a long listen cannot leave it unable to
+reply, and pacing reads from the *start* of each call — without that, a
+server that closed streams instantly could burn the day's budget in half an
+hour. `!yt-status` reports usage and remaining listening hours.
+
+If he starts streaming longer, request an increase via the
+[quota extension form](https://support.google.com/youtube/contact/yt_api_form)
+and raise `YT_DAILY_UNITS` once granted.
+
+### What differs from Twitch
+
+| | Twitch | YouTube |
+|---|---|---|
+| All fun/social commands, AI, persona, memory | ✅ | ✅ |
+| `!ban`, `!timeout` | ✅ | ✅ (moderator required) |
+| `!unban` | ✅ | ❌ needs a ban id the API only returns at ban time |
+| `!clear` | ✅ | ❌ no bulk clear exists |
+| `!uptime`, `!title` | ✅ | ✅ (no category — YouTube has none) |
+| `!followage`, `!clip`, `!so` | ✅ | ❌ not exposed by the Data API |
+| Raids, subs, cheers | ✅ | ❌ (Super Chats arrive but are not yet wired) |
+| Reply latency | instant | ~1–10s |
+
+A command that cannot run on a platform says so in chat. Nothing throws.
+
+One YouTube-specific detail: moderation there works on channel ids, and the
+API has no name lookup. So `!ban SomeName` resolves against people who have
+posted recently rather than against YouTube at large, and says so when it
+cannot find them.
+
+---
+
 ## Stream events
 
 Alerts come from two sources, and the split matters: **most of them need no scopes
@@ -285,8 +364,9 @@ are credentials and runtime state.
 
 ```bash
 npm run dev     # node --watch
-npm test        # 54 tests, no network access required
-npm run auth    # re-authorize an account
+npm test        # 124 tests, no network access required
+npm run auth          # re-authorize Twitch
+npm run auth youtube  # authorize YouTube
 ```
 
 The test suite stubs the Anthropic client, so it covers the request shape, the tool

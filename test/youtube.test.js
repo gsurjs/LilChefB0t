@@ -1,0 +1,482 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+
+import { QuotaLedger, COST, pacificDay } from '../src/youtube/quota.js';
+import { YouTubeAuth, describeTokenError } from '../src/youtube/auth.js';
+import { YouTubeApi, QuotaExceededError, ChatEndedError } from '../src/youtube/api.js';
+import { YouTubeChat } from '../src/youtube/chat.js';
+import { config } from '../src/config.js';
+
+async function quotaFile(contents) {
+    const dir = await mkdtemp(path.join(tmpdir(), 'chefbot-ytq-'));
+    const file = path.join(dir, 'yt-quota.json');
+    if (contents) await writeFile(file, JSON.stringify(contents), 'utf8');
+    return file;
+}
+
+// ───────────────────────────────── quota ─────────────────────────────────
+
+test('quota charges the documented unit costs', async () => {
+    const ledger = await new QuotaLedger({ limit: 10_000, reserve: 0, file: await quotaFile() }).load();
+
+    assert.equal(ledger.charge('liveChatMessages.streamList'), 5);
+    assert.equal(ledger.charge('liveChatMessages.insert'), 20);
+    assert.equal(ledger.charge('videos.list'), 1);
+    assert.equal(ledger.summary.used, 26);
+
+    await ledger.close();
+});
+
+/**
+ * The reserve is what stops a long listen from leaving the bot unable to
+ * speak: reads stop early, writes may use the last of the budget.
+ */
+test('the reserve keeps room to reply after reads are cut off', async () => {
+    const ledger = await new QuotaLedger({ limit: 100, reserve: 40, file: await quotaFile() }).load();
+
+    // Spend up to the read ceiling (100 - 40 = 60).
+    for (let i = 0; i < 12; i += 1) ledger.charge('liveChatMessages.streamList'); // 60 units
+    assert.equal(ledger.summary.used, 60);
+
+    assert.equal(ledger.canAfford('liveChatMessages.streamList'), false, 'reads stop at the reserve');
+    assert.equal(ledger.canAfford('liveChatMessages.insert'), true, 'replies may use the reserve');
+
+    await ledger.close();
+});
+
+test('quota rolls over on a new Pacific day without throwing', async () => {
+    const file = await quotaFile({ day: '2020-01-01', used: 9999, calls: { 'videos.list': 3 } });
+    const ledger = await new QuotaLedger({ limit: 10_000, file }).load();
+
+    assert.doesNotThrow(() => ledger.canAfford('videos.list'));
+    assert.equal(ledger.summary.day, pacificDay());
+    assert.equal(ledger.summary.used, 0);
+    assert.deepEqual(ledger.summary.calls, {});
+
+    await ledger.close();
+});
+
+test('markExhausted stops everything until the reset', async () => {
+    const ledger = await new QuotaLedger({ limit: 1000, reserve: 100, file: await quotaFile() }).load();
+
+    ledger.markExhausted();
+    assert.equal(ledger.canAfford('liveChatMessages.streamList'), false);
+    assert.equal(ledger.canAfford('liveChatMessages.insert'), false);
+    assert.equal(ledger.summary.remaining, 0);
+
+    await ledger.close();
+});
+
+test('the quota day follows Pacific time, including daylight saving', () => {
+    // Summer: PDT is UTC-7, so the day turns over at 07:00 UTC.
+    assert.equal(pacificDay(new Date('2026-06-01T06:59:00Z')), '2026-05-31');
+    assert.equal(pacificDay(new Date('2026-06-01T07:00:00Z')), '2026-06-01');
+
+    // Winter: PST is UTC-8, so it turns over an hour later. Using UTC here
+    // would reset the budget at the wrong moment for several months a year.
+    assert.equal(pacificDay(new Date('2026-01-15T07:59:00Z')), '2026-01-14');
+    assert.equal(pacificDay(new Date('2026-01-15T08:00:00Z')), '2026-01-15');
+});
+
+// ────────────────────────────────── auth ─────────────────────────────────
+
+test('a Testing-status refresh token failure names the actual cause', () => {
+    const message = describeTokenError(400, { error: 'invalid_grant' });
+
+    assert.match(message, /invalid_grant/);
+    assert.match(message, /Testing/, 'the 7-day Testing expiry is the usual cause and must be named');
+    assert.match(message, /In production/);
+    assert.match(message, /npm run auth/);
+});
+
+test('other OAuth failures are distinguished', () => {
+    assert.match(describeTokenError(401, { error: 'invalid_client' }), /YT_CLIENT_ID/);
+    assert.match(describeTokenError(400, { error: 'unauthorized_client' }), /TVs and Limited Input/);
+});
+
+test('the access token is cached and reused until it nears expiry', async () => {
+    let refreshes = 0;
+    const auth = new YouTubeAuth({
+        clientId: 'id',
+        clientSecret: 'secret',
+        refreshToken: 'rt',
+        fetchImpl: async () => {
+            refreshes += 1;
+            return { ok: true, json: async () => ({ access_token: `tok${refreshes}`, expires_in: 3600 }) };
+        }
+    });
+
+    assert.equal(await auth.accessToken(), 'tok1');
+    assert.equal(await auth.accessToken(), 'tok1', 'second call must reuse the cached token');
+    assert.equal(refreshes, 1);
+});
+
+test('concurrent callers share a single refresh', async () => {
+    let refreshes = 0;
+    const auth = new YouTubeAuth({
+        clientId: 'id',
+        refreshToken: 'rt',
+        fetchImpl: async () => {
+            refreshes += 1;
+            await new Promise((r) => setTimeout(r, 10));
+            return { ok: true, json: async () => ({ access_token: 'tok', expires_in: 3600 }) };
+        }
+    });
+
+    await Promise.all([auth.accessToken(), auth.accessToken(), auth.accessToken()]);
+    assert.equal(refreshes, 1, 'the chat loop and a command must not each trigger a refresh');
+});
+
+test('a near-expired token is refreshed rather than used', async () => {
+    let refreshes = 0;
+    const auth = new YouTubeAuth({
+        clientId: 'id',
+        refreshToken: 'rt',
+        fetchImpl: async () => {
+            refreshes += 1;
+            // Expires inside the safety margin, so it must never be reused.
+            return { ok: true, json: async () => ({ access_token: `tok${refreshes}`, expires_in: 10 }) };
+        }
+    });
+
+    await auth.accessToken();
+    await auth.accessToken();
+    assert.equal(refreshes, 2);
+});
+
+test('a missing refresh token fails with a usable instruction', async () => {
+    const auth = new YouTubeAuth({ clientId: 'id', refreshToken: '' });
+    await assert.rejects(() => auth.accessToken(), /npm run auth/);
+});
+
+// ─────────────────────────────────── api ─────────────────────────────────
+
+function apiHarness({ responses = [], limit = 10_000, reserve = 0 } = {}) {
+    const requests = [];
+    let i = 0;
+    const quota = {
+        used: 0,
+        canAfford() {
+            return this.used < limit - reserve;
+        },
+        charge(op) {
+            this.used += COST[op] ?? 1;
+            return COST[op] ?? 1;
+        },
+        markExhausted() {
+            this.used = limit;
+        },
+        summary: { used: 0, limit }
+    };
+
+    const api = new YouTubeApi({
+        auth: { accessToken: async () => 'tok' },
+        quota,
+        fetchImpl: async (url, init) => {
+            requests.push({ url: url.toString(), method: init?.method ?? 'GET' });
+            const next = responses[Math.min(i, responses.length - 1)];
+            i += 1;
+            return next;
+        }
+    });
+    return { api, quota, requests };
+}
+
+const ok = (payload) => ({ ok: true, status: 200, json: async () => payload });
+const fail = (status, payload) => ({ ok: false, status, json: async () => payload });
+
+test('every call charges quota, including ones that fail', async () => {
+    const { api, quota } = apiHarness({ responses: [fail(500, { error: { message: 'boom' } })] });
+
+    await assert.rejects(() => api.getStreamStatus('vid'));
+    assert.equal(quota.used, COST['videos.list'], 'a failed call still consumed quota at Google');
+});
+
+test('a quotaExceeded response raises QuotaExceededError and marks the budget spent', async () => {
+    const { api, quota } = apiHarness({
+        responses: [fail(403, { error: { message: 'quota', errors: [{ reason: 'quotaExceeded' }] } })]
+    });
+
+    await assert.rejects(
+        () => api.streamMessages({ liveChatId: 'abc' }),
+        (err) => err instanceof QuotaExceededError
+    );
+    assert.equal(quota.used, 10_000, 'the ledger must agree with Google, not its own estimate');
+});
+
+test('a chat that has ended raises ChatEndedError, not a generic failure', async () => {
+    const { api } = apiHarness({
+        responses: [fail(403, { error: { message: 'over', errors: [{ reason: 'liveChatEnded' }] } })]
+    });
+
+    await assert.rejects(
+        () => api.streamMessages({ liveChatId: 'abc' }),
+        (err) => err instanceof ChatEndedError
+    );
+});
+
+test('calls are refused locally once the budget is gone, before hitting the network', async () => {
+    const { api, requests } = apiHarness({ responses: [ok({})], limit: 0 });
+
+    await assert.rejects(
+        () => api.streamMessages({ liveChatId: 'abc' }),
+        (err) => err instanceof QuotaExceededError
+    );
+    assert.equal(requests.length, 0, 'no request should have been sent');
+});
+
+test('findActiveLiveChat walks uploads rather than using search.list', async () => {
+    const { api, requests, quota } = apiHarness({
+        responses: [
+            ok({ items: [{ contentDetails: { relatedPlaylists: { uploads: 'UU123' } } }] }),
+            ok({ items: [{ contentDetails: { videoId: 'vid1' } }] }),
+            ok({
+                items: [
+                    {
+                        id: 'vid1',
+                        snippet: { title: 'Cooking stream' },
+                        liveStreamingDetails: {
+                            activeLiveChatId: 'chat1',
+                            actualStartTime: '2026-01-01T00:00:00Z',
+                            concurrentViewers: '42'
+                        }
+                    }
+                ]
+            })
+        ]
+    });
+
+    const live = await api.findActiveLiveChat('UCchannel');
+
+    assert.equal(live.liveChatId, 'chat1');
+    assert.equal(live.videoId, 'vid1');
+    assert.equal(live.concurrentViewers, 42);
+    assert.ok(!requests.some((r) => r.url.includes('/search')), 'search.list costs 100 units and must be avoided');
+    assert.equal(quota.used, 3, 'channels + playlistItems + videos = 3 units');
+});
+
+test('the uploads playlist id is looked up once and then cached', async () => {
+    const { api, requests } = apiHarness({
+        responses: [
+            ok({ items: [{ contentDetails: { relatedPlaylists: { uploads: 'UU123' } } }] }),
+            ok({ items: [] }),
+            ok({ items: [] })
+        ]
+    });
+
+    await api.findActiveLiveChat('UCchannel');
+    const afterFirst = requests.filter((r) => r.url.includes('/channels')).length;
+    await api.findActiveLiveChat('UCchannel');
+    const afterSecond = requests.filter((r) => r.url.includes('/channels')).length;
+
+    assert.equal(afterFirst, 1);
+    assert.equal(afterSecond, 1, 'the playlist id never changes, so it must not be fetched twice');
+});
+
+test('a finished broadcast is not treated as live', async () => {
+    const { api } = apiHarness({
+        responses: [
+            ok({ items: [{ contentDetails: { relatedPlaylists: { uploads: 'UU1' } } }] }),
+            ok({ items: [{ contentDetails: { videoId: 'vid1' } }] }),
+            ok({
+                items: [
+                    {
+                        id: 'vid1',
+                        snippet: { title: 'Old stream' },
+                        liveStreamingDetails: { activeLiveChatId: 'chat1', actualEndTime: '2026-01-01T02:00:00Z' }
+                    }
+                ]
+            })
+        ]
+    });
+
+    assert.equal(await api.findActiveLiveChat('UCchannel'), null);
+});
+
+test('sendMessage truncates to YouTube\'s 200-character limit', async () => {
+    let body = null;
+    const api = new YouTubeApi({
+        auth: { accessToken: async () => 'tok' },
+        quota: { canAfford: () => true, charge: () => 20, summary: { used: 0, limit: 10_000 } },
+        fetchImpl: async (_url, init) => {
+            body = JSON.parse(init.body);
+            return ok({});
+        }
+    });
+
+    await api.sendMessage('chat1', 'x'.repeat(500));
+    assert.equal(body.snippet.textMessageDetails.messageText.length, 200);
+});
+
+test('a timeout sends a temporary ban capped at the API maximum', async () => {
+    let body = null;
+    const api = new YouTubeApi({
+        auth: { accessToken: async () => 'tok' },
+        quota: { canAfford: () => true, charge: () => 20, summary: { used: 0, limit: 10_000 } },
+        fetchImpl: async (_url, init) => {
+            body = JSON.parse(init.body);
+            return ok({});
+        }
+    });
+
+    await api.banUser('chat1', 'UCtarget', { durationSeconds: 999_999 });
+    assert.equal(body.snippet.type, 'temporary');
+    assert.equal(body.snippet.banDurationSeconds, 86_400, 'YouTube caps a temporary ban at 24h');
+
+    await api.banUser('chat1', 'UCtarget');
+    assert.equal(body.snippet.type, 'permanent');
+    assert.equal('banDurationSeconds' in body.snippet, false);
+});
+
+// ────────────────────────────────── chat ─────────────────────────────────
+
+/**
+ * Drives the read loop over a fixed script of batches, then ends the chat so
+ * the loop terminates. Without that the loop would spin on the last batch for
+ * as long as the test waited.
+ */
+function chatHarness({ batches }) {
+    let call = 0;
+    let ended = false;
+
+    const api = {
+        findActiveLiveChat: async () => ({ liveChatId: 'chat1', videoId: 'vid1', title: 'Stream', startedAt: null }),
+        streamMessages: async () => {
+            if (call >= batches.length) {
+                ended = true;
+                throw new ChatEndedError('stream over');
+            }
+            const batch = batches[call];
+            call += 1;
+            return { messages: batch, nextPageToken: `t${call}`, pollingIntervalMillis: 0 };
+        },
+        sendMessage: async () => ({})
+    };
+
+    // No pacing: the ten-second floor is a production guard, not a test wait.
+    const chat = new YouTubeChat({ api, ownChannelId: 'UCbot', minReadIntervalMs: 0 });
+
+    /** Resolves once the scripted batches have all been read. */
+    const drain = async () => {
+        for (let i = 0; i < 200 && !ended; i += 1) await new Promise((r) => setTimeout(r, 5));
+    };
+
+    return { chat, drain, callCount: () => call };
+}
+
+const ytMessage = (channelId, displayName, text, extra = {}) => ({
+    id: `m-${Math.random()}`,
+    snippet: { type: 'textMessageEvent', displayMessage: text },
+    authorDetails: { channelId, displayName, isChatModerator: false, isChatOwner: false, ...extra }
+});
+
+test('the backlog on joining is skipped, so old commands are not answered', async () => {
+    const { chat, drain } = chatHarness({
+        batches: [
+            [ytMessage('UCviewer', 'Viewer', '!uptime'), ytMessage('UCviewer', 'Viewer', '!dice')], // history
+            [ytMessage('UCviewer', 'Viewer', '!clip')], // live
+            []
+        ]
+    });
+
+    const seen = [];
+    chat.onMessage(({ text }) => void seen.push(text));
+    await chat.connect();
+    await drain();
+    chat.quit();
+
+    assert.ok(!seen.includes('!uptime'), 'backlog must not be answered');
+    assert.ok(!seen.includes('!dice'), 'backlog must not be answered');
+    assert.ok(seen.includes('!clip'), 'messages after joining must be');
+});
+
+test('the bot never acts on its own messages', async () => {
+    const { chat, drain } = chatHarness({
+        batches: [[], [ytMessage('UCbot', 'LilChef', '!uptime'), ytMessage('UCviewer', 'Viewer', 'hello')], []]
+    });
+
+    const seen = [];
+    chat.onMessage(({ text }) => void seen.push(text));
+    await chat.connect();
+    await drain();
+    chat.quit();
+
+    assert.deepEqual(seen, ['hello']);
+});
+
+test('non-text events such as Super Chats are not treated as commands', async () => {
+    const superChat = {
+        id: 'sc1',
+        snippet: { type: 'superChatEvent', displayMessage: '!ban someone' },
+        authorDetails: { channelId: 'UCviewer', displayName: 'Viewer' }
+    };
+    const { chat, drain } = chatHarness({ batches: [[], [superChat], []] });
+
+    const seen = [];
+    chat.onMessage(({ text }) => void seen.push(text));
+    await chat.connect();
+    await drain();
+    chat.quit();
+
+    assert.deepEqual(seen, [], 'a Super Chat is an event, not chat input');
+});
+
+test('viewers are identified by channel id, not by display name', async () => {
+    const { chat, drain } = chatHarness({
+        batches: [[], [ytMessage('UCviewer', 'Some Display Name', 'hi', { isChatModerator: true })], []]
+    });
+
+    const users = [];
+    chat.onMessage(({ user }) => void users.push(user));
+    await chat.connect();
+    await drain();
+    chat.quit();
+
+    assert.equal(users.length, 1);
+    // Display names on YouTube are neither unique nor stable, so identity --
+    // which drives cooldowns, notes and admin rights -- must not come from one.
+    assert.equal(users[0].userName, 'UCviewer');
+    assert.equal(users[0].displayName, 'Some Display Name');
+    assert.equal(users[0].isMod, true);
+    assert.equal(users[0].isAdmin, false);
+});
+
+test('an account listed in YT_ADMIN_CHANNEL_IDS is an admin', async () => {
+    const previous = config.youtube.adminChannelIds;
+    config.youtube.adminChannelIds = ['UCboss'];
+    try {
+        const { chat, drain } = chatHarness({ batches: [[], [ytMessage('UCboss', 'Boss', 'hi')], []] });
+        const users = [];
+        chat.onMessage(({ user }) => void users.push(user));
+        await chat.connect();
+        await drain();
+        chat.quit();
+
+        assert.equal(users[0]?.isAdmin, true);
+    } finally {
+        config.youtube.adminChannelIds = previous;
+    }
+});
+
+test('say() does nothing when not in a live chat', async () => {
+    let sends = 0;
+    const chat = new YouTubeChat({
+        api: {
+            findActiveLiveChat: async () => null,
+            sendMessage: async () => {
+                sends += 1;
+            }
+        },
+        minReadIntervalMs: 0
+    });
+
+    await chat.connect();
+    await chat.say('anyone there?');
+    chat.quit();
+
+    assert.equal(sends, 0, 'sending into a chat we have not joined would just waste quota');
+    assert.equal(chat.isLive, false);
+});
