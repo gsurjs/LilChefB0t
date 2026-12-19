@@ -29,20 +29,47 @@ export async function createYouTubePlatform() {
 
     const api = new YouTubeApi({ auth, quota });
 
-    // Resolve the bot's own channel so it never answers itself. A failure
-    // here is not fatal: the worst case is the bot reacting to its own
-    // messages, which the command prefix and cooldowns already make unlikely.
-    let ownChannelId = null;
+    // Resolve the channel the bot speaks as, so it never answers itself.
+    let ownChannelId = config.youtube.botChannelId || null;
+
     try {
         const token = await auth.accessToken();
-        const response = await fetch('https://www.googleapis.com/youtube/v3/channels?part=id&mine=true', {
-            headers: { authorization: `Bearer ${token}` }
-        });
+        const response = await fetch(
+            'https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true&maxResults=50',
+            { headers: { authorization: `Bearer ${token}` } }
+        );
+
         if (response.ok) {
-            const payload = await response.json();
-            ownChannelId = payload?.items?.[0]?.id ?? null;
             quota.charge('channels.list');
-            logger.info(`YouTube posting as channel ${ownChannelId}`);
+            const channels = (await response.json())?.items ?? [];
+
+            if (channels.length === 0) {
+                logger.warn('The authorized Google account has no YouTube channel — it cannot post in chat.');
+            } else if (ownChannelId) {
+                const named = channels.find((c) => c.id === ownChannelId);
+                logger.info(
+                    `YouTube posting as "${named?.snippet?.title ?? 'unknown'}" (${ownChannelId}, from YT_BOT_CHANNEL_ID)`
+                );
+                if (!named) {
+                    logger.warn(
+                        `YT_BOT_CHANNEL_ID is ${ownChannelId}, which this token does not own. ` +
+                            `It owns: ${channels.map((c) => `${c.snippet?.title} (${c.id})`).join(', ')}`
+                    );
+                }
+            } else if (channels.length === 1) {
+                ownChannelId = channels[0].id;
+                logger.info(`YouTube posting as "${channels[0].snippet?.title}" (${ownChannelId})`);
+            } else {
+                // Ambiguous: Google does not document which channel a
+                // device-flow token speaks as when an account owns several.
+                ownChannelId = channels[0].id;
+                logger.warn(
+                    `The authorized account owns ${channels.length} YouTube channels, so which one the bot ` +
+                        `posts as is ambiguous. Assuming "${channels[0].snippet?.title}" (${ownChannelId}). ` +
+                        `Set YT_BOT_CHANNEL_ID to be sure. Owned: ` +
+                        channels.map((c) => `${c.snippet?.title} (${c.id})`).join(', ')
+                );
+            }
         } else {
             logger.warn(`Could not resolve the bot's own YouTube channel (HTTP ${response.status})`);
         }

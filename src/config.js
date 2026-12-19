@@ -125,6 +125,18 @@ export const config = {
         channelId: str('YT_CHANNEL_ID'),
 
         /**
+         * The bot's OWN channel id, used to ignore its own messages.
+         *
+         * Normally discovered automatically. Set it explicitly when the
+         * authorizing Google account owns more than one YouTube channel:
+         * `channels.list?mine=true` can return several and there is no
+         * documented way to tell which one a device-flow token speaks as, so
+         * guessing risks the bot either answering itself or filtering the
+         * wrong person.
+         */
+        botChannelId: str('YT_BOT_CHANNEL_ID'),
+
+        /**
          * Admins on YouTube, by channel id.
          *
          * Not by display name: YouTube display names are not unique and can be

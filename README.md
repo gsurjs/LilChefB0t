@@ -240,9 +240,27 @@ and posting as the bot both work from the bot's own Google account.
    `YT_REFRESH_TOKEN` to set
 5. Set `YT_CHANNEL_ID` to the `UC...` id of the channel to watch
 
-For `!ban` / `!timeout` on YouTube, the broadcaster adds the bot's account as
-a **live chat moderator** in YouTube Studio. A designated moderator is
-sufficient; owner access is not required.
+### The bot's name in chat
+
+There is no "bot username" setting on YouTube. **The name viewers see is the
+YouTube channel of whichever Google account authorized the bot.** To post as
+LilChef, that account's channel must be called LilChef.
+
+Simplest is a Google account whose only channel is the bot's. If the account
+owns several, Google does not document which one a device-flow token speaks
+as, so set `YT_BOT_CHANNEL_ID` explicitly — `npm run auth youtube` lists
+every channel the token owns, and the bot confirms its choice at startup.
+
+### What the broadcaster has to do
+
+Almost nothing. Posting in a public live chat needs no permission from the
+channel owner, and reading it needs only an API-authorized token, so the bot
+joins like any other viewer.
+
+The one exception is moderation: for `!ban` / `!timeout`, the broadcaster
+adds the bot's account as a **live chat moderator** in YouTube Studio. A
+designated moderator is sufficient; owner access is not required, and no
+credentials are shared.
 
 Unlike Twitch's device-code tokens, Google refresh tokens are reusable, so
 `YT_REFRESH_TOKEN` lives in an environment variable and needs no volume.

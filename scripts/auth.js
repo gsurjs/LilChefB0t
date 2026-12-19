@@ -232,16 +232,32 @@ async function authorizeYouTube(rl) {
 
     console.log('\n  ✅ Authorized.');
 
-    // Name the channel so it is obvious which account will be speaking.
+    // Name the channel(s), because this is the single thing people get wrong:
+    // the bot's name in chat is the authorizing account's channel name, and
+    // an account that owns several makes it ambiguous.
+    let channels = [];
     try {
-        const response = await fetch('https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true', {
-            headers: { authorization: `Bearer ${tokens.access_token}` }
-        });
-        const payload = await response.json();
-        const channel = payload?.items?.[0];
-        if (channel) console.log(`     Posting as: ${channel.snippet?.title} (${channel.id})`);
+        const response = await fetch(
+            'https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true&maxResults=50',
+            { headers: { authorization: `Bearer ${tokens.access_token}` } }
+        );
+        channels = (await response.json())?.items ?? [];
     } catch {
         // Cosmetic only.
+    }
+
+    if (channels.length === 1) {
+        console.log(`\n  This token speaks as: ${channels[0].snippet?.title}  (${channels[0].id})`);
+        console.log('  That name is what viewers will see in chat.');
+    } else if (channels.length > 1) {
+        console.warn(`\n  ⚠ This account owns ${channels.length} YouTube channels:`);
+        for (const c of channels) console.warn(`      ${c.snippet?.title}  ${c.id}`);
+        console.warn('    Which one the bot posts as is not something Google documents for this');
+        console.warn('    flow, so set YT_BOT_CHANNEL_ID to the one you want and the bot will');
+        console.warn('    confirm it at startup.');
+    } else {
+        console.warn('\n  ⚠ This Google account has no YouTube channel, so it cannot post in chat.');
+        console.warn('    Create one at youtube.com, then re-run this.');
     }
 
     console.log(`\n${'─'.repeat(60)}`);
