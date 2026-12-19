@@ -28,7 +28,7 @@ export function aiCommands() {
             help: 'Ask LilChef anything. Knows live stream info.',
             usage: '!chefbot <your question>',
             userCooldown: config.ai.cooldownMs,
-            handler: async ({ user, args, bot }) => {
+            handler: async ({ user, args, bot, platform }) => {
                 if (!bot.state.aiEnabled) {
                     return `🤖 Chef AI is currently disabled. Admins can enable it with !ai-toggle`;
                 }
@@ -45,7 +45,8 @@ export function aiCommands() {
                 const result = await bot.ai.ask({
                     username: user.userName,
                     displayName: user.displayName,
-                    question
+                    question,
+                    platform
                 });
 
                 return formatAiReply(result, user.displayName);

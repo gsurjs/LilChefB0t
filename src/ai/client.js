@@ -78,8 +78,20 @@ export class ClaudeClient {
         ];
     }
 
-    #buildUserTurn({ username, displayName, question, includeChat }) {
+    #buildUserTurn({ username, displayName, question, includeChat, platform }) {
         const parts = [];
+
+        // YouTube cuts live chat messages at 200 characters, and the reply
+        // carries a "chef emoji @Name: " prefix before any of the answer. Past
+        // roughly 150 characters of content the reply splits into two chat
+        // messages, which reads worse and costs twice the quota, since every
+        // send is 20 units.
+        if (platform === 'youtube') {
+            parts.push(
+                '<channel_note>You are replying in YouTube live chat, which truncates at 200 ' +
+                    'characters. Keep this reply under 150 characters — one short sentence.</channel_note>'
+            );
+        }
 
         if (includeChat) {
             const recent = this.#memory.recentChat({ exclude: 1 });
@@ -101,7 +113,7 @@ export class ClaudeClient {
      * Ask Claude a question on behalf of a viewer.
      * Returns { ok, text, reason } -- never throws.
      */
-    async ask({ username, displayName, question, includeChat = true }) {
+    async ask({ username, displayName, question, includeChat = true, platform = 'twitch' }) {
         if (!config.ai.apiKey) {
             return { ok: false, reason: 'no_key', text: 'AI is not configured (no ANTHROPIC_API_KEY).' };
         }
@@ -112,7 +124,7 @@ export class ClaudeClient {
         }
 
         const messages = [
-            { role: 'user', content: this.#buildUserTurn({ username, displayName, question, includeChat }) }
+            { role: 'user', content: this.#buildUserTurn({ username, displayName, question, includeChat, platform }) }
         ];
 
         try {

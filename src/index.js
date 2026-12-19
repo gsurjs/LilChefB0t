@@ -168,7 +168,8 @@ async function main() {
             const result = await ai.ask({
                 username,
                 displayName: user.displayName,
-                question: text
+                question: text,
+                platform: platform.name
             });
             for (const line of formatAiReply(result, user.displayName)) {
                 await ctx.reply(line);

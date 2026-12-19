@@ -302,3 +302,41 @@ test('event reactions run without tools or chat history', async () => {
     assert.equal('tools' in client.requests[0], false, 'no tools on the event path');
     assert.ok(!client.requests[0].messages[0].content.includes('is he live?'), 'no chat history');
 });
+
+/**
+ * YouTube truncates live chat at 200 characters and every send costs 20 quota
+ * units, so a reply that splits in two costs double and reads worse. The
+ * model is told the limit rather than the text being cut afterwards.
+ */
+test('a YouTube reply tells the model about the shorter limit', async () => {
+    const { ai, client } = harness({ responses: [textResponse('ok')] });
+    await ai.ask({ username: 'v', displayName: 'V', question: 'hi', platform: 'youtube' });
+
+    const turn = client.requests[0].messages[0].content;
+    assert.match(turn, /YouTube live chat/);
+    assert.match(turn, /under 150 characters/);
+});
+
+test('a Twitch reply says nothing about YouTube', async () => {
+    const { ai, client } = harness({ responses: [textResponse('ok')] });
+    await ai.ask({ username: 'v', displayName: 'V', question: 'hi', platform: 'twitch' });
+
+    assert.ok(!/YouTube/.test(client.requests[0].messages[0].content));
+});
+
+test('the platform defaults to twitch when unspecified', async () => {
+    const { ai, client } = harness({ responses: [textResponse('ok')] });
+    await ai.ask({ username: 'v', displayName: 'V', question: 'hi' });
+
+    assert.ok(!/YouTube/.test(client.requests[0].messages[0].content));
+});
+
+test('the channel note sits outside the cached system prefix', async () => {
+    const { ai, client } = harness({ responses: [textResponse('ok')] });
+    await ai.ask({ username: 'v', displayName: 'V', question: 'hi', platform: 'youtube' });
+
+    // Putting it in `system` would give the two platforms different cache
+    // prefixes and halve the hit rate for no benefit.
+    const [systemBlock] = client.requests[0].system;
+    assert.ok(!/YouTube/.test(systemBlock.text), 'the cached prefix must stay identical across platforms');
+});
