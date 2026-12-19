@@ -230,10 +230,21 @@ Nothing here needs the broadcaster's Google login. Reading a public live chat
 and posting as the bot both work from the bot's own Google account.
 
 1. **Google Cloud Console** — new project, enable **YouTube Data API v3**
-2. **OAuth consent screen** — External, then **set it to "In production"**
-   > A consent screen left in *Testing* issues refresh tokens that expire
-   > after 7 days. The bot names this specifically if it ever sees
-   > `invalid_grant`, but it is easier to avoid.
+2. **Use Personal mode.** Start at
+   [console.cloud.google.com/auth/overview/personal](https://console.cloud.google.com/auth/overview/personal),
+   signed in as the account the bot will post as.
+
+   > This matters. An *External* app requesting the `youtube` scope cannot be
+   > published without completing Google's verification — which needs a
+   > registered domain, proven ownership in Search Console, and a hosted
+   > privacy policy. Leaving it in *Testing* instead caps refresh tokens at
+   > **7 days**, so the bot dies weekly.
+   >
+   > Personal mode avoids all of it: no verification, no 7-day expiry, no
+   > unverified-app warning. The tradeoff is that only the account which
+   > created the project can authorize it, and the choice cannot be changed
+   > later — neither of which matters for a single-account bot.
+
 3. **Credentials → OAuth client ID**, application type **"TVs and Limited
    Input devices"** (required for the device flow)
 4. `npm run auth youtube` — prints a code for google.com/device, then the
