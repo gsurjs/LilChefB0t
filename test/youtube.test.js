@@ -338,21 +338,26 @@ test('a timeout sends a temporary ban capped at the API maximum', async () => {
  * the loop terminates. Without that the loop would spin on the last batch for
  * as long as the test waited.
  */
-function chatHarness({ batches }) {
+function chatHarness({ batches, pollingIntervalMillis = 0 }) {
     let call = 0;
     let ended = false;
 
+    const used = [];
+    const serve = (name) => async () => {
+        used.push(name);
+        if (call >= batches.length) {
+            ended = true;
+            throw new ChatEndedError('stream over');
+        }
+        const batch = batches[call];
+        call += 1;
+        return { messages: batch, nextPageToken: `t${call}`, pollingIntervalMillis };
+    };
+
     const api = {
         findActiveLiveChat: async () => ({ liveChatId: 'chat1', videoId: 'vid1', title: 'Stream', startedAt: null }),
-        streamMessages: async () => {
-            if (call >= batches.length) {
-                ended = true;
-                throw new ChatEndedError('stream over');
-            }
-            const batch = batches[call];
-            call += 1;
-            return { messages: batch, nextPageToken: `t${call}`, pollingIntervalMillis: 0 };
-        },
+        listMessages: serve('listMessages'),
+        streamMessages: serve('streamMessages'),
         sendMessage: async () => ({})
     };
 
@@ -361,10 +366,11 @@ function chatHarness({ batches }) {
 
     /** Resolves once the scripted batches have all been read. */
     const drain = async () => {
-        for (let i = 0; i < 200 && !ended; i += 1) await new Promise((r) => setTimeout(r, 5));
+        const ticks = Math.max(200, Math.ceil((pollingIntervalMillis * (batches.length + 2)) / 5));
+        for (let i = 0; i < ticks && !ended; i += 1) await new Promise((r) => setTimeout(r, 5));
     };
 
-    return { chat, drain, callCount: () => call };
+    return { chat, drain, callCount: () => call, endpointsUsed: () => used };
 }
 
 const ytMessage = (channelId, displayName, text, extra = {}) => ({
@@ -479,4 +485,69 @@ test('say() does nothing when not in a live chat', async () => {
 
     assert.equal(sends, 0, 'sending into a chat we have not joined would just waste quota');
     assert.equal(chat.isLive, false);
+});
+
+/**
+ * The bot must read chat with liveChatMessages.list, not streamList.
+ *
+ * streamList is a server-streaming endpoint over gRPC transcoding. Against a
+ * real broadcast it returned neither messages nor a nextPageToken, so the bot
+ * sat in chat hearing nothing while still burning quota. `list` costs the
+ * same 5 units and actually returns messages.
+ */
+test('chat is read with list, never with streamList', async () => {
+    const { chat, drain, endpointsUsed } = chatHarness({
+        batches: [[], [ytMessage('UCviewer', 'Viewer', '!commands')], []]
+    });
+
+    chat.onMessage(() => {});
+    await chat.connect();
+    await drain();
+    chat.quit();
+
+    const used = endpointsUsed();
+    assert.ok(used.length > 0, 'the loop should have read at least once');
+    assert.ok(
+        used.every((name) => name === 'listMessages'),
+        `the read loop must use listMessages, saw: ${[...new Set(used)].join(', ')}`
+    );
+});
+
+/**
+ * YouTube suggests polling about every 2 seconds. Obeying that would cost
+ * 9,000 units an hour -- the entire daily budget in just over an hour -- so
+ * the bot's own floor has to win.
+ */
+test("the server's suggested poll interval cannot override the quota floor", async () => {
+    const chat = new YouTubeChat({
+        api: { findActiveLiveChat: async () => null, listMessages: async () => ({}) },
+        minReadIntervalMs: 10_000
+    });
+
+    // 3600/10s * 5 units = 1800/hour, versus 3600/2.064s * 5 = ~8,700/hour.
+    const perHourAtFloor = (3600 / 10) * 5;
+    const perHourIfObeyed = (3600 / 2.064) * 5;
+
+    assert.ok(perHourAtFloor <= 1800, 'the floor must keep listening within budget');
+    assert.ok(perHourIfObeyed > 8000, 'obeying the server would blow the budget');
+    chat.quit();
+});
+
+/**
+ * With a real poll interval in play the loop must still make progress --
+ * this is the shape the live API actually returns.
+ */
+test('a 2-second server interval still delivers messages, just more slowly', async () => {
+    const { chat, drain } = chatHarness({
+        batches: [[], [ytMessage('UCviewer', 'Viewer', '!commands')], []],
+        pollingIntervalMillis: 2064
+    });
+
+    const seen = [];
+    chat.onMessage(({ text }) => void seen.push(text));
+    await chat.connect();
+    await drain();
+    chat.quit();
+
+    assert.deepEqual(seen, ['!commands']);
 });

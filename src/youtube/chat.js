@@ -53,6 +53,7 @@ export class YouTubeChat {
     #offlineSince = null;
     #lastReadStartedAt = 0;
     #minReadIntervalMs;
+    #serverIntervalMs = 0;
 
     constructor({ api, ownChannelId = null, minReadIntervalMs = MIN_READ_INTERVAL_MS }) {
         this.#api = api;
@@ -60,10 +61,19 @@ export class YouTubeChat {
         this.#minReadIntervalMs = minReadIntervalMs;
     }
 
-    /** Wait until the next read is allowed to start. */
+    /**
+     * Wait until the next read may start.
+     *
+     * Paced from the START of the previous call, and never faster than
+     * minReadIntervalMs however short an interval the server suggests.
+     * YouTube asks for roughly 2s, which would be 9,000 units an hour --
+     * the whole daily budget in just over an hour. Ten seconds costs 1,800
+     * an hour and still collects every message, because each call returns
+     * everything since the last page token.
+     */
     async #pace() {
-        const earliest = this.#lastReadStartedAt + this.#minReadIntervalMs;
-        const wait = earliest - Date.now();
+        const gap = Math.max(this.#minReadIntervalMs, this.#serverIntervalMs);
+        const wait = this.#lastReadStartedAt + gap - Date.now();
         if (wait > 0) await sleep(wait);
         this.#lastReadStartedAt = Date.now();
     }
@@ -145,12 +155,19 @@ export class YouTubeChat {
         while (this.#running && this.#liveChatId) {
             try {
                 await this.#pace();
-                const { messages, nextPageToken, pollingIntervalMillis } = await this.#api.streamMessages({
+                // liveChatMessages.list, not streamList. streamList is a
+                // server-streaming endpoint over gRPC transcoding, and against
+                // a real broadcast it returned neither messages nor a page
+                // token, so the bot heard nothing at all. list costs the same
+                // 5 units and works; the pacing above is what keeps the quota
+                // equivalent to what streamList was budgeted at.
+                const { messages, nextPageToken, pollingIntervalMillis } = await this.#api.listMessages({
                     liveChatId: this.#liveChatId,
                     pageToken: this.#pageToken
                 });
 
                 this.#pageToken = nextPageToken;
+                this.#serverIntervalMs = pollingIntervalMillis ?? 0;
                 this.#backoff = ERROR_BACKOFF_MS;
 
                 // The first read without a page token returns up to ~75
@@ -166,9 +183,6 @@ export class YouTubeChat {
                     for (const raw of messages) await this.#dispatch(raw);
                 }
 
-                // streamList does not return pollingIntervalMillis; the plain
-                // list fallback does, and asking for a longer gap is allowed.
-                if (pollingIntervalMillis > 0) await sleep(pollingIntervalMillis);
             } catch (err) {
                 if (err instanceof ChatEndedError) {
                     logger.info('YouTube live chat ended — leaving chat and watching for the next stream');
