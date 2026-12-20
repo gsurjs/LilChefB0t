@@ -604,3 +604,44 @@ test('an error with no structured body still names the path and status', async (
         }
     );
 });
+
+/**
+ * YouTube display names are handles and already begin with "@", while every
+ * caller prefixes its own. Left alone this produced "@@leg_stiltz" in chat.
+ */
+test('the leading @ on a YouTube handle is not doubled', async () => {
+    const { chat, drain } = chatHarness({
+        batches: [[], [ytMessage('UCviewer', '@leg_stiltz', 'hi')], []]
+    });
+
+    const users = [];
+    chat.onMessage(({ user }) => void users.push(user));
+    await chat.connect();
+    await drain();
+    chat.quit();
+
+    assert.equal(users[0].displayName, 'leg_stiltz', 'the @ belongs to the caller, not the stored name');
+    assert.ok(!users[0].displayName.startsWith('@'));
+});
+
+test('reply() does not double the @ either', async () => {
+    const sent = [];
+    const chat = new YouTubeChat({
+        api: {
+            findActiveLiveChat: async () => ({ liveChatId: 'c', videoId: 'v', title: 't', startedAt: null }),
+            // Quiet chat that stays open, so the loop does not end the session
+            // out from under the reply being tested.
+            listMessages: async () => ({ messages: [], nextPageToken: 't', pollingIntervalMillis: 0 }),
+            sendMessage: async (_id, text) => void sent.push(text)
+        },
+        minReadIntervalMs: 60_000
+    });
+    await chat.connect();
+
+    await chat.reply('hello there', { authorDetails: { displayName: '@leg_stiltz' } });
+    chat.quit();
+
+    assert.equal(sent.length, 1);
+    assert.ok(!sent[0].includes('@@'), `doubled the @: ${sent[0]}`);
+    assert.match(sent[0], /@leg_stiltz hello there/);
+});

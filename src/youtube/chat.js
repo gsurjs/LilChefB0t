@@ -227,7 +227,9 @@ export class YouTubeChat {
             // unique nor stable, so using one as an identity would let anyone
             // inherit another viewer's cooldowns, notes or admin rights.
             userName: author.channelId,
-            displayName: author.displayName ?? 'someone',
+            // YouTube handles already carry the "@", and every caller adds
+            // its own, which produced "@@leg_stiltz" in chat.
+            displayName: (author.displayName ?? 'someone').replace(/^@+/, ''),
             isMod: Boolean(author.isChatModerator),
             isBroadcaster: Boolean(author.isChatOwner),
             isAdmin: config.youtube.adminChannelIds.includes(author.channelId),
@@ -272,7 +274,7 @@ export class YouTubeChat {
      * this only adds one when it is missing.
      */
     async reply(text, msg) {
-        const name = msg?.authorDetails?.displayName;
+        const name = (msg?.authorDetails?.displayName ?? '').replace(/^@+/, '');
         const alreadyNamed = name && text.includes(`@${name}`);
         await this.say(alreadyNamed || !name ? text : `@${name} ${text}`);
     }
