@@ -551,3 +551,56 @@ test('a 2-second server interval still delivers messages, just more slowly', asy
 
     assert.deepEqual(seen, ['!commands']);
 });
+
+/**
+ * Endpoint paths. The resource is named liveChatMessages but the URL path is
+ * liveChat/messages -- with the slash. Getting it wrong returns a bare 404
+ * that reads like the chat has ended, which is why reading worked while every
+ * send silently failed in production.
+ */
+test('every liveChat call uses the slashed URL path', async () => {
+    const urls = [];
+    const api = new YouTubeApi({
+        auth: { accessToken: async () => 'tok' },
+        quota: { canAfford: () => true, charge: () => 1, summary: { used: 0, limit: 10_000 } },
+        fetchImpl: async (url) => {
+            urls.push(new URL(url.toString()).pathname);
+            return { ok: true, status: 200, json: async () => ({}) };
+        }
+    });
+
+    await api.listMessages({ liveChatId: 'c' });
+    await api.sendMessage('c', 'hi');
+    await api.banUser('c', 'UCtarget');
+    await api.deleteMessage('m1');
+
+    assert.deepEqual(urls, [
+        '/youtube/v3/liveChat/messages',
+        '/youtube/v3/liveChat/messages',
+        '/youtube/v3/liveChat/bans',
+        '/youtube/v3/liveChat/messages'
+    ]);
+
+    for (const path of urls) {
+        assert.ok(!/liveChatMessages|liveChatBans/.test(path), `"${path}" uses the resource name, not the URL path`);
+    }
+});
+
+test('an error with no structured body still names the path and status', async () => {
+    const api = new YouTubeApi({
+        auth: { accessToken: async () => 'tok' },
+        quota: { canAfford: () => true, charge: () => 1, summary: { used: 0, limit: 10_000 } },
+        fetchImpl: async () => ({ ok: false, status: 404, json: async () => ({}) })
+    });
+
+    await assert.rejects(
+        () => api.sendMessage('c', 'hi'),
+        (err) => {
+            // "unknown error" told us nothing; the path is what identified the bug.
+            assert.match(err.message, /404/);
+            assert.match(err.message, /liveChat\/messages/);
+            assert.ok(!/unknown error/.test(err.message));
+            return true;
+        }
+    );
+});

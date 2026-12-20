@@ -96,8 +96,14 @@ export class YouTubeApi {
             if (isChatEnded(payload)) {
                 throw new ChatEndedError(payload.error?.message ?? 'The live chat is no longer available.');
             }
+            const detail =
+                payload.error?.message ??
+                payload.error?.errors?.[0]?.reason ??
+                // A 404 from a wrong path returns no structured error at all,
+                // so fall back to whatever came back rather than "unknown".
+                (Object.keys(payload).length > 0 ? JSON.stringify(payload).slice(0, 200) : 'empty response body');
             throw new Error(
-                `YouTube ${operation} failed (HTTP ${response.status}): ${payload.error?.message ?? 'unknown error'}`
+                `YouTube ${operation} failed (HTTP ${response.status}) at ${url.pathname}: ${detail}`
             );
         }
 
@@ -233,7 +239,10 @@ export class YouTubeApi {
     /** Post a message. YouTube caps live chat messages at 200 characters. */
     async sendMessage(liveChatId, text) {
         return this.#request('liveChatMessages.insert', {
-            path: 'liveChatMessages',
+            // liveChat/messages, with the slash. The resource is named
+            // liveChatMessages but the path is not; getting this wrong is a
+            // 404 that reads like the chat is gone.
+            path: 'liveChat/messages',
             method: 'POST',
             params: { part: 'snippet' },
             body: {
@@ -273,7 +282,7 @@ export class YouTubeApi {
     /** Delete a single chat message. YouTube has no "clear all" equivalent. */
     async deleteMessage(messageId) {
         return this.#request('liveChatMessages.delete', {
-            path: 'liveChatMessages',
+            path: 'liveChat/messages',
             method: 'DELETE',
             params: { id: messageId }
         });
