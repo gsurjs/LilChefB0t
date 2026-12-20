@@ -176,3 +176,66 @@ test('duplicate names and aliases are rejected at registration', () => {
     assert.throws(() => registry.register({ name: '!c', aliases: ['!b'], handler: () => null }), /Duplicate alias/);
     assert.throws(() => registry.register({ name: 'noprefix', handler: () => null }), /must start with/);
 });
+
+/**
+ * One registry serves every chat the bot is in, so cooldown keys must be
+ * scoped per platform. Without that, running a command on Twitch silenced it
+ * on YouTube for the length of the cooldown -- and silently, because a
+ * channel-wide cooldown deliberately does not explain itself. !socials
+ * appearing dead on YouTube is exactly how this showed up.
+ */
+test('a channel-wide cooldown on one platform does not silence the other', async () => {
+    const registry = new CommandRegistry().register({
+        name: '!socials',
+        globalCooldown: 60_000,
+        handler: () => 'links'
+    });
+
+    const onPlatform = async (platform) => {
+        const sent = [];
+        await registry.dispatch({
+            platform,
+            user: viewer,
+            text: '!socials',
+            reply: async (line) => void sent.push(line)
+        });
+        return sent;
+    };
+
+    assert.deepEqual(await onPlatform('twitch'), ['links']);
+    assert.deepEqual(await onPlatform('youtube'), ['links'], 'YouTube must not inherit the Twitch cooldown');
+
+    // And each platform still rate-limits itself.
+    assert.deepEqual(await onPlatform('twitch'), []);
+    assert.deepEqual(await onPlatform('youtube'), []);
+});
+
+test('per-user cooldowns are also scoped per platform', async () => {
+    const registry = new CommandRegistry().register({
+        name: '!dice',
+        userCooldown: 60_000,
+        handler: () => 'rolled'
+    });
+
+    const roll = async (platform) => {
+        const sent = [];
+        await registry.dispatch({
+            platform,
+            user: viewer,
+            text: '!dice',
+            reply: async (line) => void sent.push(line)
+        });
+        return sent[0];
+    };
+
+    assert.equal(await roll('twitch'), 'rolled');
+    assert.equal(await roll('youtube'), 'rolled', 'the same person on the other platform is not blocked');
+    assert.match(await roll('twitch'), /before you can use/);
+});
+
+test('dispatch without a platform still works, defaulting to twitch', async () => {
+    const registry = new CommandRegistry().register({ name: '!ping', handler: () => 'pong' });
+    const sent = [];
+    await registry.dispatch({ user: viewer, text: '!ping', reply: async (l) => void sent.push(l) });
+    assert.deepEqual(sent, ['pong']);
+});

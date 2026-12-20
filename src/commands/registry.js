@@ -84,29 +84,46 @@ export class CommandRegistry {
         return true;
     }
 
+    /**
+     * Cooldown keys are scoped per platform.
+     *
+     * One registry serves every chat the bot is in, so without the scope a
+     * channel-wide cooldown triggered on Twitch would silence the same
+     * command on YouTube -- silently, since global cooldowns deliberately do
+     * not explain themselves. Two chats are separate rooms; a cooldown exists
+     * to stop one of them being spammed, not both.
+     */
+    #keyFor(command, platform, user) {
+        return {
+            global: `${platform}:${command.name}`,
+            user: `${platform}:${command.name}:${user.userName}`
+        };
+    }
+
     /** Returns remaining ms, or 0 when ready. Admins skip cooldowns. */
-    #cooldownRemaining(command, user) {
+    #cooldownRemaining(command, platform, user) {
         if (isAdmin(user)) return 0;
         const now = Date.now();
+        const key = this.#keyFor(command, platform, user);
 
         if (command.globalCooldown > 0) {
-            const last = this.#globalCooldowns.get(command.name) ?? 0;
+            const last = this.#globalCooldowns.get(key.global) ?? 0;
             const left = command.globalCooldown - (now - last);
             if (left > 0) return left;
         }
         if (command.userCooldown > 0) {
-            const key = `${command.name}:${user.userName}`;
-            const last = this.#userCooldowns.get(key) ?? 0;
+            const last = this.#userCooldowns.get(key.user) ?? 0;
             const left = command.userCooldown - (now - last);
             if (left > 0) return left;
         }
         return 0;
     }
 
-    #markUsed(command, user) {
+    #markUsed(command, platform, user) {
         const now = Date.now();
-        if (command.globalCooldown > 0) this.#globalCooldowns.set(command.name, now);
-        if (command.userCooldown > 0) this.#userCooldowns.set(`${command.name}:${user.userName}`, now);
+        const key = this.#keyFor(command, platform, user);
+        if (command.globalCooldown > 0) this.#globalCooldowns.set(key.global, now);
+        if (command.userCooldown > 0) this.#userCooldowns.set(key.user, now);
     }
 
     /**
@@ -127,7 +144,7 @@ export class CommandRegistry {
             return true;
         }
 
-        const waitMs = this.#cooldownRemaining(command, ctx.user);
+        const waitMs = this.#cooldownRemaining(command, ctx.platform ?? 'twitch', ctx.user);
         if (waitMs > 0) {
             // Channel-wide cooldowns stay silent so a spammed command cannot be
             // turned into bot spam of its own.
@@ -141,7 +158,7 @@ export class CommandRegistry {
 
         try {
             const response = await command.handler({ ...ctx, args, command });
-            this.#markUsed(command, ctx.user);
+            this.#markUsed(command, ctx.platform ?? 'twitch', ctx.user);
             for (const line of [response].flat()) {
                 if (line) await ctx.reply(line);
             }
@@ -175,11 +192,13 @@ export class CommandRegistry {
         this.#pruneTimer = setInterval(() => {
             const now = Date.now();
             let dropped = 0;
-            for (const [key, at] of this.#userCooldowns) {
-                // An hour is longer than any cooldown here, so this is always safe.
-                if (now - at > 60 * 60 * 1000) {
-                    this.#userCooldowns.delete(key);
-                    dropped += 1;
+            // An hour is longer than any cooldown here, so this is always safe.
+            for (const map of [this.#userCooldowns, this.#globalCooldowns]) {
+                for (const [key, at] of map) {
+                    if (now - at > 60 * 60 * 1000) {
+                        map.delete(key);
+                        dropped += 1;
+                    }
                 }
             }
             if (dropped > 0) logger.debug(`Pruned ${dropped} stale cooldown entries`);
