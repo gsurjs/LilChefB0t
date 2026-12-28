@@ -645,3 +645,77 @@ test('reply() does not double the @ either', async () => {
     assert.ok(!sent[0].includes('@@'), `doubled the @: ${sent[0]}`);
     assert.match(sent[0], /@leg_stiltz hello there/);
 });
+
+/**
+ * Read pacing has to stretch as the daily budget drains.
+ *
+ * At a fixed 10s interval the budget ran out after five hours and the bot
+ * left chat mid-stream -- which is what happened on a 4.8-hour streaming day.
+ * Slower late replies beat no replies.
+ */
+test('read pacing slows as the quota budget depletes', async () => {
+    // Each case gets its own array: a quit() chat can still have one read in
+    // flight, and a shared array would attribute it to the next case.
+    const makeChat = (fractionUsed) => {
+        const intervals = [];
+        let lastStart = 0;
+        const api = {
+            quota: { fractionUsed },
+            findActiveLiveChat: async () => ({ liveChatId: 'c', videoId: 'v', title: 't', startedAt: null }),
+            listMessages: async () => {
+                const now = Date.now();
+                if (lastStart) intervals.push(now - lastStart);
+                lastStart = now;
+                return { messages: [], nextPageToken: 't', pollingIntervalMillis: 0 };
+            },
+            sendMessage: async () => ({})
+        };
+        // 100ms base keeps the test fast; the ladder multiplies it.
+        return { chat: new YouTubeChat({ api, ownChannelId: 'UCbot', minReadIntervalMs: 100 }), intervals };
+    };
+
+    for (const [used, expectedMultiplier] of [
+        [0.1, 1],
+        [0.6, 1.5],
+        [0.8, 3],
+        [0.95, 6]
+    ]) {
+        const { chat, intervals } = makeChat(used);
+        await chat.connect();
+        await new Promise((r) => setTimeout(r, 100 * expectedMultiplier * 2.5));
+        chat.quit();
+
+        const observed = intervals[0] ?? 0;
+        const expected = 100 * expectedMultiplier;
+        assert.ok(
+            observed >= expected * 0.8,
+            `at ${used * 100}% used the gap should be ~${expected}ms, saw ${observed}ms`
+        );
+    }
+});
+
+test('the reserve is small, because reads stopping means commands stop too', async () => {
+    const { QuotaLedger } = await import('../src/youtube/quota.js');
+    const dir = await mkdtemp(path.join(tmpdir(), 'chefbot-reserve-'));
+    const ledger = await new QuotaLedger({ file: path.join(dir, 'q.json') }).load();
+
+    // Default reserve is now 200 units: enough for ten replies, not 1,000
+    // units stranded behind a read ceiling the bot can never spend.
+    for (let i = 0; i < 1959; i += 1) ledger.charge('liveChatMessages.streamList'); // 9,795
+    assert.equal(ledger.canAfford('liveChatMessages.streamList'), true, 'reads run close to the limit');
+    assert.equal(ledger.canAfford('liveChatMessages.insert'), true, 'and a reply still fits');
+
+    await ledger.close();
+});
+
+test('fractionUsed tracks the day and drives the ladder', async () => {
+    const { QuotaLedger } = await import('../src/youtube/quota.js');
+    const dir = await mkdtemp(path.join(tmpdir(), 'chefbot-frac-'));
+    const ledger = await new QuotaLedger({ limit: 1000, file: path.join(dir, 'q.json') }).load();
+
+    assert.equal(ledger.fractionUsed, 0);
+    ledger.charge('liveChatMessages.insert'); // 20 of 1000
+    assert.ok(Math.abs(ledger.fractionUsed - 0.02) < 1e-9);
+
+    await ledger.close();
+});

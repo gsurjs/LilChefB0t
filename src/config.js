@@ -148,7 +148,7 @@ export const config = {
         dailyUnits: num('YT_DAILY_UNITS', 10_000),
 
         /** Units held back so the bot can still reply once listening has run long. */
-        reserveUnits: num('YT_RESERVE_UNITS', 1000),
+        reserveUnits: num('YT_RESERVE_UNITS', 200),
 
         /** How often to check whether the channel has gone live, in ms. */
         livePollMs: num('YT_LIVE_POLL_MS', 5 * 60 * 1000),

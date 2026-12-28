@@ -18,6 +18,25 @@ const YT_MAX_MESSAGE = 200;
  */
 const MIN_READ_INTERVAL_MS = 10_000;
 
+/**
+ * Read pacing slows as the day's budget depletes.
+ *
+ * A fixed 10s pace costs 1,800 units an hour and runs out after five hours,
+ * at which point the bot went silent mid-stream -- which is exactly what
+ * happened on a 4.8-hour streaming day. Stretching the interval as the budget
+ * drains trades latency for staying present: slower late replies beat no
+ * replies. The ladder below covers roughly ten hours instead of five.
+ */
+const PACE_LADDER = [
+    { budgetUsedUnder: 0.5, multiplier: 1 }, //  10s
+    { budgetUsedUnder: 0.75, multiplier: 1.5 }, //  15s
+    { budgetUsedUnder: 0.9, multiplier: 3 }, //  30s
+    { budgetUsedUnder: Infinity, multiplier: 6 } //  60s
+];
+
+/** Back off the live check once the budget is gone; it cannot join anyway. */
+const EXHAUSTED_LIVE_CHECK_MS = 30 * 60 * 1000;
+
 /** Backoff after an unexpected error, doubling to a ceiling. */
 const ERROR_BACKOFF_MS = 5000;
 const MAX_BACKOFF_MS = 120_000;
@@ -51,6 +70,8 @@ export class YouTubeChat {
     #seenFirstBatch = false;
     #sent = 0;
     #offlineSince = null;
+    #quotaNoticeLogged = false;
+    #liveCheckMs = config.youtube.livePollMs;
     #lastReadStartedAt = 0;
     #minReadIntervalMs;
     #serverIntervalMs = 0;
@@ -71,8 +92,15 @@ export class YouTubeChat {
      * an hour and still collects every message, because each call returns
      * everything since the last page token.
      */
+    /** The read interval for the budget remaining right now. */
+    #pacedInterval() {
+        const used = this.#api.quota?.fractionUsed ?? 0;
+        const step = PACE_LADDER.find((s) => used < s.budgetUsedUnder) ?? PACE_LADDER.at(-1);
+        return this.#minReadIntervalMs * step.multiplier;
+    }
+
     async #pace() {
-        const gap = Math.max(this.#minReadIntervalMs, this.#serverIntervalMs);
+        const gap = Math.max(this.#pacedInterval(), this.#serverIntervalMs);
         const wait = this.#lastReadStartedAt + gap - Date.now();
         if (wait > 0) await sleep(wait);
         this.#lastReadStartedAt = Date.now();
@@ -115,12 +143,34 @@ export class YouTubeChat {
     async connect() {
         this.#running = true;
         await this.#checkLive();
-        this.#liveTimer = setInterval(() => void this.#checkLive(), config.youtube.livePollMs);
-        this.#liveTimer.unref?.();
+        this.#restartLiveTimer();
         logger.info(
             `YouTube watching channel ${config.youtube.channelId} ` +
                 `(live check every ${Math.round(config.youtube.livePollMs / 60_000)}m)`
         );
+    }
+
+    /** (Re)arm the live-check timer at the current interval. */
+    #restartLiveTimer() {
+        if (this.#liveTimer) clearInterval(this.#liveTimer);
+        this.#liveTimer = setInterval(() => void this.#checkLive(), this.#liveCheckMs);
+        this.#liveTimer.unref?.();
+    }
+
+    /** Budget gone: stop checking every few minutes, it cannot join anyway. */
+    #slowLiveChecks() {
+        if (this.#liveCheckMs === EXHAUSTED_LIVE_CHECK_MS) return;
+        this.#liveCheckMs = EXHAUSTED_LIVE_CHECK_MS;
+        this.#restartLiveTimer();
+    }
+
+    /** Budget back after the Pacific reset: resume the normal cadence. */
+    #normalLiveChecks() {
+        if (this.#liveCheckMs === config.youtube.livePollMs) return;
+        this.#liveCheckMs = config.youtube.livePollMs;
+        this.#quotaNoticeLogged = false;
+        this.#restartLiveTimer();
+        logger.info('YouTube budget available again — resuming normal live checks');
     }
 
     async #checkLive() {
@@ -128,6 +178,8 @@ export class YouTubeChat {
 
         try {
             const live = await this.#api.findActiveLiveChat();
+            // Getting this far means the budget is spendable again.
+            this.#normalLiveChecks();
             if (!live) {
                 if (!this.#offlineSince) this.#offlineSince = Date.now();
                 return;
@@ -144,7 +196,14 @@ export class YouTubeChat {
             this.#readLoop = this.#readMessages();
         } catch (err) {
             if (err instanceof QuotaExceededError) {
-                logger.warn(`YouTube live check skipped: ${err.message}`);
+                // Once a day, not every five minutes: the log was unreadable.
+                if (!this.#quotaNoticeLogged) {
+                    this.#quotaNoticeLogged = true;
+                    logger.warn(
+                        `YouTube budget spent for today — pausing live checks until the Pacific reset. ${err.message}`
+                    );
+                }
+                this.#slowLiveChecks();
                 return;
             }
             logger.warn(`YouTube live check failed: ${err.message}`);

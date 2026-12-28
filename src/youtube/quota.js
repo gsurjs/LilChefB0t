@@ -58,10 +58,12 @@ export class QuotaLedger {
     /**
      * @param {object} opts
      * @param {number} opts.limit    Daily unit allowance.
-     * @param {number} opts.reserve  Units held back for sending replies, so a
-     *   long listen cannot consume the whole budget and leave the bot mute.
+     * @param {number} opts.reserve  Units held back for sending replies.
+     *   Small on purpose: reads stopping means the bot cannot receive a
+     *   command either, so a large reserve just strands units. It exists only
+     *   so an in-flight reply can still go out.
      */
-    constructor({ limit = DEFAULT_DAILY_UNITS, reserve = 1000, file = paths.ytQuota } = {}) {
+    constructor({ limit = DEFAULT_DAILY_UNITS, reserve = 200, file = paths.ytQuota } = {}) {
         this.#limit = limit;
         this.#reserve = reserve;
         this.#store = new JsonStore(file, { day: pacificDay(), used: 0, calls: {} });
@@ -121,6 +123,12 @@ export class QuotaLedger {
             `YouTube quota exhausted for ${this.#store.data.day}. The bot leaves YouTube chat ` +
                 'until it resets at midnight Pacific.'
         );
+    }
+
+    /** How much of the day's budget is gone, 0..1. Drives read pacing. */
+    get fractionUsed() {
+        this.#rollDay();
+        return this.#limit > 0 ? this.#store.data.used / this.#limit : 1;
     }
 
     get summary() {
