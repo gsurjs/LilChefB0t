@@ -2,6 +2,7 @@ import { LEVEL } from './registry.js';
 import { config } from '../config.js';
 import { logger } from '../logger.js';
 import { humanDuration } from '../util.js';
+import { estimateHoursLeft } from '../youtube/chat.js';
 
 export function adminCommands() {
     return [
@@ -98,14 +99,19 @@ export function adminCommands() {
                 if (!yt) return '📺 YouTube is not configured on this bot.';
 
                 const q = yt.quota.summary;
-                // 5 units roughly every 10s of listening.
-                const perHour = (3600 / 10) * 5;
-                const hoursLeft = (q.remaining / perHour).toFixed(1);
+                // Walks the pacing ladder: a flat figure understates it,
+                // because reads slow down as the budget drains.
+                const hoursLeft = estimateHoursLeft({
+                    used: q.used,
+                    limit: q.limit,
+                    baseIntervalMs: config.youtube.minReadIntervalMs
+                }).toFixed(1);
 
                 return (
                     `📺 YouTube: ${yt.chat.isLive ? `🔴 in chat (${yt.chat.videoId})` : 'watching for a stream'} | ` +
                     `quota ${q.used}/${q.limit} (${q.percentUsed}%) for ${q.day} Pacific | ` +
-                    `~${hoursLeft}h of listening left | ${yt.chat.messagesSent} sent today`
+                    `reading every ${Math.round(yt.chat.readIntervalMs / 1000)}s | ` +
+                    `~${hoursLeft}h left | ${yt.chat.messagesSent} sent today`
                 );
             }
         },

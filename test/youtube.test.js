@@ -719,3 +719,43 @@ test('fractionUsed tracks the day and drives the ladder', async () => {
 
     await ledger.close();
 });
+
+/**
+ * !yt-status reports hours of listening left. A flat
+ * "remaining / cost-per-hour" figure understates it badly, because pacing
+ * slows as the budget drains -- the estimate has to walk the same ladder the
+ * reader does.
+ */
+test('hours-left accounts for the pacing ladder, not a flat rate', async () => {
+    const { estimateHoursLeft } = await import('../src/youtube/chat.js');
+
+    const fresh = estimateHoursLeft({ used: 0, limit: 10_000, baseIntervalMs: 10_000 });
+    const flat = 10_000 / ((3600 / 10) * 5); // the old, wrong maths
+
+    assert.ok(fresh > 9 && fresh < 12, `expected ~10.4h from a full budget, got ${fresh.toFixed(1)}`);
+    assert.ok(fresh > flat * 1.8, 'the ladder roughly doubles coverage versus a flat rate');
+});
+
+test('hours-left shrinks as the budget is consumed, and bottoms out at zero', async () => {
+    const { estimateHoursLeft } = await import('../src/youtube/chat.js');
+    const at = (used) => estimateHoursLeft({ used, limit: 10_000, baseIntervalMs: 10_000 });
+
+    assert.ok(at(0) > at(5_000), 'half spent must report less than full');
+    assert.ok(at(5_000) > at(9_000));
+    assert.equal(at(10_000), 0, 'a spent budget has no hours left');
+});
+
+test('a longer base interval buys proportionally more coverage', async () => {
+    const { estimateHoursLeft } = await import('../src/youtube/chat.js');
+    const ten = estimateHoursLeft({ used: 0, limit: 10_000, baseIntervalMs: 10_000 });
+    const fifteen = estimateHoursLeft({ used: 0, limit: 10_000, baseIntervalMs: 15_000 });
+
+    // This is the lever to reach for before filing a quota extension.
+    assert.ok(fifteen > ten * 1.4, `15s should buy ~1.5x of 10s: ${ten.toFixed(1)} vs ${fifteen.toFixed(1)}`);
+});
+
+test('the read interval is configurable rather than a constant', async () => {
+    const { config } = await import('../src/config.js');
+    assert.equal(typeof config.youtube.minReadIntervalMs, 'number');
+    assert.ok(config.youtube.minReadIntervalMs >= 1000, 'a sane floor, so a typo cannot melt the quota');
+});

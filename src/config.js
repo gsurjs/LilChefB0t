@@ -150,6 +150,15 @@ export const config = {
         /** Units held back so the bot can still reply once listening has run long. */
         reserveUnits: num('YT_RESERVE_UNITS', 200),
 
+        /**
+         * Seconds between chat reads at full budget, in ms.
+         *
+         * The dominant cost: 10s is 1,800 units an hour and covers about ten
+         * hours a day; 15s covers about fifteen. Raise it if !yt-status shows
+         * the budget running low on long streaming days.
+         */
+        minReadIntervalMs: num('YT_MIN_READ_INTERVAL_MS', 10_000),
+
         /** How often to check whether the channel has gone live, in ms. */
         livePollMs: num('YT_LIVE_POLL_MS', 5 * 60 * 1000),
 

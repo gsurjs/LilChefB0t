@@ -27,7 +27,7 @@ const MIN_READ_INTERVAL_MS = 10_000;
  * drains trades latency for staying present: slower late replies beat no
  * replies. The ladder below covers roughly ten hours instead of five.
  */
-const PACE_LADDER = [
+export const PACE_LADDER = [
     { budgetUsedUnder: 0.5, multiplier: 1 }, //  10s
     { budgetUsedUnder: 0.75, multiplier: 1.5 }, //  15s
     { budgetUsedUnder: 0.9, multiplier: 3 }, //  30s
@@ -55,6 +55,27 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms).unref?.()
  * The bot leaves chat when the stream ends, when the quota runs out, or when
  * Google reports the chat closed, and resumes on the next live stream.
  */
+/**
+ * Hours of listening the remaining budget buys, walking the same ladder the
+ * reader uses. A flat "remaining / cost-per-hour" figure understates it badly,
+ * because pacing slows as the budget drains.
+ */
+export function estimateHoursLeft({ used, limit, baseIntervalMs, unitsPerRead = 5 }) {
+    let covered = 0;
+    let from = used;
+
+    for (const step of PACE_LADDER) {
+        const ceiling = Math.min(limit, limit * step.budgetUsedUnder);
+        const budget = ceiling - from;
+        if (budget <= 0) continue;
+
+        const readsPerHour = 3600 / ((baseIntervalMs * step.multiplier) / 1000);
+        covered += budget / (readsPerHour * unitsPerRead);
+        from = ceiling;
+    }
+    return covered;
+}
+
 export class YouTubeChat {
     #api;
     #messageHandlers = [];
@@ -76,7 +97,7 @@ export class YouTubeChat {
     #minReadIntervalMs;
     #serverIntervalMs = 0;
 
-    constructor({ api, ownChannelId = null, minReadIntervalMs = MIN_READ_INTERVAL_MS }) {
+    constructor({ api, ownChannelId = null, minReadIntervalMs = config.youtube.minReadIntervalMs }) {
         this.#api = api;
         this.#ownChannelId = ownChannelId;
         this.#minReadIntervalMs = minReadIntervalMs;
@@ -92,6 +113,11 @@ export class YouTubeChat {
      * an hour and still collects every message, because each call returns
      * everything since the last page token.
      */
+    /** The read interval in force right now, for operator-facing output. */
+    get readIntervalMs() {
+        return this.#pacedInterval();
+    }
+
     /** The read interval for the budget remaining right now. */
     #pacedInterval() {
         const used = this.#api.quota?.fractionUsed ?? 0;
